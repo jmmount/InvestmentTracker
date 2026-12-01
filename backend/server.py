@@ -171,14 +171,14 @@ def build_payload(db):
         gain = round2(value - a["cost"]) if value is not None else None
         graham = m[7] if m else None
         graham_note = (m[8] or "") if m else "No market data yet for this ticker"
-        # Same history the watchlist cards show, from the same helpers:
-        # 3M/6M/1Y changes, annual dividends + trailing yield, and the
-        # 1-year daily closes behind the price-history line.
+        # Same price history the watchlist cards show, from the same
+        # helpers: 3M/6M/1Y changes and the 1-year daily closes behind
+        # the price-history line. (No dividend fields here — holdings
+        # cards don't show dividends; the watchlist keeps its own.)
         close_date = m[9] if m else None
         change_3m, _ = _price_change(db, ticker, price, close_date, 3)
         change_6m, _ = _price_change(db, ticker, price, close_date, 6)
         change_1y, _ = _price_change(db, ticker, price, close_date, 12)
-        annual, yld = _watchlist_dividends(db, ticker, price, close_date)
         hist = _watchlist_price_history(db, ticker, close_date)
         positions.append({
             "ticker": ticker,
@@ -192,8 +192,6 @@ def build_payload(db):
             "change_3m_pct": change_3m,
             "change_6m_pct": change_6m,
             "change_1y_pct": change_1y,
-            "dividends": annual,
-            "dividend_yield_pct": yld,
             "price_history": hist,
             "week_close": m[5] if m else None,
             "week_change_pct": m[6] if m else None,

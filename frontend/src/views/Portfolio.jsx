@@ -1,5 +1,5 @@
 import { DonutChart, GainBars, HistoryChart, MarginBars, sectorColor } from '../components/charts.jsx'
-import { DividendsSection, PriceHistorySection } from '../components/history.jsx'
+import { PriceHistorySection } from '../components/history.jsx'
 
 const money = (v, digits = 2) =>
   `$${v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`
@@ -50,7 +50,6 @@ function HoldingCard({ p, isBuyCandidate }) {
         {isBuyCandidate && <span className="badge">Below Graham · buy candidate</span>}
       </p>
       <PriceHistorySection item={p} />
-      <DividendsSection item={p} />
     </article>
   )
 }
@@ -117,7 +116,7 @@ export default function Portfolio({ data: d, loading }) {
         lots table by the backend. Cost basis: {d.cost_basis}{' '}
         Reinvested dividends excluded from cost: {money(d.total_dividend_reinvested)}.
         {d.market_as_of ? (
-          <> Prices, Graham numbers and day/week moves come from yfinance (close of {d.market_as_of}). Dividend history and price history come from the same price feed.</>
+          <> Prices, Graham numbers and day/week moves come from yfinance (close of {d.market_as_of}). Price history comes from the same price feed.</>
         ) : (
           <> Prices and Graham numbers update with the next refresh.</>
         )}
