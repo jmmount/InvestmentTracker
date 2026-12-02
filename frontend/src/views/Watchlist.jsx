@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { API_BASE } from '../config.js'
 import { DividendsSection, PriceHistorySection } from '../components/history.jsx'
+import { MiniBars, MiniLine } from '../components/charts.jsx'
 
 // Watchlist view: tickers Jason adds by symbol, one accordion card
 // each — collapsed it shows ticker, company name and sector; tap the
