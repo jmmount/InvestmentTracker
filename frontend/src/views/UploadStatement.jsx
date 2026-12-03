@@ -17,6 +17,8 @@ export default function UploadStatement() {
   const [phase, setPhase] = useState('idle') // idle | uploading | preview | confirming | done
   const [preview, setPreview] = useState(null)
   const [checked, setChecked] = useState({})
+  const [salesChecked, setSalesChecked] = useState({})
+  const [splitsChecked, setSplitsChecked] = useState({})
   const [result, setResult] = useState(null)
   const [error, setError] = useState('')
 
@@ -25,6 +27,8 @@ export default function UploadStatement() {
     setPhase('idle')
     setPreview(null)
     setChecked({})
+    setSalesChecked({})
+    setSplitsChecked({})
     setResult(null)
     setError('')
   }
@@ -47,8 +51,21 @@ export default function UploadStatement() {
       ;(data.lots || []).forEach((lot, i) => {
         initial[i] = lot.status === 'new'
       })
+      const initialSales = {}
+      ;(data.sales || []).forEach((sale, i) => {
+        // needs_review sales are recorded (not applied) so they
+        // don't re-flag on the next upload; already-imported ones
+        // stay unchecked.
+        initialSales[i] = sale.status === 'new' || sale.status === 'needs_review'
+      })
+      const initialSplits = {}
+      ;(data.splits || []).forEach((sp, i) => {
+        initialSplits[i] = sp.status === 'new'
+      })
       setPreview(data)
       setChecked(initial)
+      setSalesChecked(initialSales)
+      setSplitsChecked(initialSplits)
       setPhase('preview')
     } catch (err) {
       setError('Could not reach the backend. Start it with python3 backend/server.py and refresh.')
@@ -59,9 +76,11 @@ export default function UploadStatement() {
   async function confirm() {
     if (!preview || phase === 'confirming') return
     const lots = (preview.lots || []).filter((lot, i) => checked[i])
+    const sales = (preview.sales || []).filter((sale, i) => salesChecked[i])
+    const splits = (preview.splits || []).filter((sp, i) => splitsChecked[i])
     const cash = preview.cash && preview.cash.balance != null ? preview.cash : null
-    if (lots.length === 0 && !cash) {
-      setError('Nothing selected to insert — check at least one new lot.')
+    if (lots.length === 0 && sales.length === 0 && splits.length === 0 && !cash) {
+      setError('Nothing selected to insert — check at least one new lot, sale or split.')
       return
     }
     setError('')
@@ -70,7 +89,7 @@ export default function UploadStatement() {
       const res = await fetch(CONFIRM_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ statement_period: preview.statement_period, lots, cash }),
+        body: JSON.stringify({ statement_period: preview.statement_period, lots, sales, splits, cash }),
       })
       const data = await res.json()
       if (!data.ok) {
@@ -87,6 +106,9 @@ export default function UploadStatement() {
   }
 
   const selected = preview ? (preview.lots || []).filter((lot, i) => checked[i]).length : 0
+  const selectedSales = preview ? (preview.sales || []).filter((sale, i) => salesChecked[i]).length : 0
+  const selectedSplits = preview ? (preview.splits || []).filter((sp, i) => splitsChecked[i]).length : 0
+  const selectedTotal = selected + selectedSales + selectedSplits
   const reviewRows = preview ? [...(preview.unhandled || [])] : []
 
   return (
@@ -123,7 +145,9 @@ export default function UploadStatement() {
         <>
           <p className="notice">
             Statement {preview.statement_period} — {preview.to_insert} lot{preview.to_insert === 1 ? '' : 's'} to
-            insert, {(preview.lots || []).filter((l) => l.status !== 'new').length} already in the database.
+            insert, {(preview.lots || []).filter((l) => l.status !== 'new').length} already in the database
+            {(preview.sales || []).length > 0 ? `, ${(preview.sales || []).filter((s) => s.status === 'new').length} sale${(preview.sales || []).filter((s) => s.status === 'new').length === 1 ? '' : 's'} to record` : ''}
+            {(preview.splits || []).length > 0 ? `, ${(preview.splits || []).filter((s) => s.status === 'new').length} split${(preview.splits || []).filter((s) => s.status === 'new').length === 1 ? '' : 's'} to record` : ''}.
             Check exactly what will be written, then confirm.
           </p>
           {preview.cash && preview.cash.balance != null ? (
@@ -166,6 +190,81 @@ export default function UploadStatement() {
               </tbody>
             </table>
           </div>
+          {(preview.sales || []).length > 0 && (
+            <>
+              <h3>Sales</h3>
+              <p className="hint">
+                Sales are matched oldest-lot-first (FIFO). A sale that
+                can't be matched is recorded for review only and does
+                not change your holdings.
+              </p>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th></th><th>Ticker</th><th>Date</th><th>Shares</th><th>Price</th><th>Proceeds</th><th>Cost basis</th><th>Gain</th><th>Status</th></tr>
+                  </thead>
+                  <tbody>
+                    {(preview.sales || []).map((sale, i) => (
+                      <tr key={i}>
+                        <td>
+                          <input
+                            type="checkbox"
+                            checked={!!salesChecked[i]}
+                            disabled={sale.status === 'already_imported'}
+                            onChange={(e) => setSalesChecked({ ...salesChecked, [i]: e.target.checked })}
+                            aria-label={`Record sale ${sale.ticker} ${sale.sale_date}`}
+                          />
+                        </td>
+                        <td>{sale.ticker}</td>
+                        <td>{sale.sale_date}</td>
+                        <td>{sale.shares}</td>
+                        <td>${sale.sale_price}</td>
+                        <td>${Number(sale.proceeds).toFixed(2)}</td>
+                        <td>{sale.cost_basis != null ? `$${Number(sale.cost_basis).toFixed(2)}` : '—'}</td>
+                        <td>{sale.realized_gain != null ? `${sale.realized_gain >= 0 ? '+' : '−'}$${Math.abs(Number(sale.realized_gain)).toFixed(2)}` : '—'}</td>
+                        <td>{sale.status === 'new' ? 'New' : sale.status === 'already_imported' ? 'Already imported' : `Needs review${sale.reason ? ` — ${sale.reason}` : ''}`}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+          {(preview.splits || []).length > 0 && (
+            <>
+              <h3>Stock splits</h3>
+              <p className="hint">
+                Splits adjust share counts at read time — your lots
+                themselves are never rewritten.
+              </p>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th></th><th>Ticker</th><th>Date</th><th>Split</th><th>Status</th></tr>
+                  </thead>
+                  <tbody>
+                    {(preview.splits || []).map((sp, i) => (
+                      <tr key={i}>
+                        <td>
+                          <input
+                            type="checkbox"
+                            checked={!!splitsChecked[i]}
+                            disabled={sp.status !== 'new'}
+                            onChange={(e) => setSplitsChecked({ ...splitsChecked, [i]: e.target.checked })}
+                            aria-label={`Record split ${sp.ticker} ${sp.split_date}`}
+                          />
+                        </td>
+                        <td>{sp.ticker}</td>
+                        <td>{sp.split_date}</td>
+                        <td>{sp.ratio_label}</td>
+                        <td>{sp.status === 'new' ? (sp.inferred ? 'New — ratio inferred, uncheck if wrong' : 'New') : sp.status === 'already_imported' ? 'Already imported' : `Needs review${sp.reason ? ` — ${sp.reason}` : ''}`}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
           {reviewRows.length > 0 && (
             <>
               <h3>Needs review — will NOT be written</h3>
@@ -187,8 +286,8 @@ export default function UploadStatement() {
           )}
           {error && <p className="error">{error}</p>}
           <p>
-            <button type="button" className="submit" disabled={(selected === 0 && !(preview.cash && preview.cash.balance != null)) || phase === 'confirming'} onClick={confirm}>
-              {phase === 'confirming' ? 'Inserting…' : selected > 0 ? `Insert ${selected} lot${selected === 1 ? '' : 's'}` : 'Record cash position'}
+            <button type="button" className="submit" disabled={(selectedTotal === 0 && !(preview.cash && preview.cash.balance != null)) || phase === 'confirming'} onClick={confirm}>
+              {phase === 'confirming' ? 'Inserting…' : selectedTotal > 0 ? `Insert ${selectedTotal} item${selectedTotal === 1 ? '' : 's'}` : 'Record cash position'}
             </button>
             {' '}
             <button type="button" onClick={reset}>Start over</button>
@@ -201,10 +300,18 @@ export default function UploadStatement() {
           <p className="notice">
             Done — {result.inserted} lot{result.inserted === 1 ? '' : 's'} inserted
             {result.inserted_tickers && result.inserted_tickers.length > 0 ? ` (${result.inserted_tickers.join(', ')})` : ''}
+            {result.sales_inserted && result.sales_inserted.length > 0 ? `, ${result.sales_inserted.length} sale${result.sales_inserted.length === 1 ? '' : 's'} recorded` : ''}
+            {result.splits_inserted && result.splits_inserted.length > 0 ? `, ${result.splits_inserted.length} split${result.splits_inserted.length === 1 ? '' : 's'} recorded` : ''}
             {result.already_in_db > 0 ? `, ${result.already_in_db} already in the database` : ''}
             {result.already_imported > 0 ? `, ${result.already_imported} already imported` : ''}.
             A backup of the database was taken before the write.
           </p>
+          {result.sales_needs_review && result.sales_needs_review.length > 0 && (
+            <p className="error">
+              {result.sales_needs_review.length} sale{result.sales_needs_review.length === 1 ? '' : 's'} recorded as needs review (not applied to holdings):
+              {' '}{result.sales_needs_review.map((s) => `${s.ticker}${s.reason ? ` — ${s.reason}` : ''}`).join('; ')}
+            </p>
+          )}
           {result.cash_recorded && (
             <p className="notice">
               Cash position recorded: ${result.cash_recorded.balance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} for {result.cash_recorded.statement_period}.

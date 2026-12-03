@@ -30,17 +30,24 @@ request, so a refresh shows up on the next page load — no restart.
   adjustment on the Nov 2026 seed lots (raw cash sum $4,956.17 vs
   Jason's settled $4,956.29), read from `sync_meta`.
 - `POST /api/upload-statement` — multipart Fidelity statement PDF;
-  returns the preview (lots to insert with per-lot status, the core
-  cash balance that would be recorded, rows that
-  need review). Writes nothing; the PDF is parsed from a temp file
+  returns the preview (lots, sales and splits to insert with
+  per-item status — sales FIFO-matched with estimated cost basis
+  and realized gain, split ratios explicit or flagged inferred —
+  the core cash balance that would be recorded, rows that need
+  review). Writes nothing; the PDF is parsed from a temp file
   that is deleted right after parsing. Needs `pdftotext` (poppler)
   on the machine running the server.
-- `POST /api/upload-statement/confirm` — `{ statement_period, lots, cash }`;
-  backs up `investments.db`, inserts exactly the confirmed lots via
-  `fidelity_pdf.ingest` (idempotent) and records the cash balance in
-  `cash_positions` (one row per statement period, re-uploads replace
-  it), verifies the write row by row. A confirm with zero lots is
-  allowed when it carries a cash position.
+- `POST /api/upload-statement/confirm` — `{ statement_period, lots,
+  sales, splits, cash }`; backs up `investments.db`, inserts exactly
+  the confirmed items via `fidelity_pdf.ingest` (idempotent) and
+  records the cash balance in `cash_positions` (one row per
+  statement period, re-uploads replace it), verifies the write row
+  by row. Sales land in `sales` (matched sales reduce holdings
+  FIFO and carry cost basis/realized gain; unmatched ones are
+  recorded `needs_review` and never applied), splits in `splits`
+  (applied at read time by `fidelity_pdf.replay`, which the refresh
+  shares — lots are never rewritten). A confirm with zero lots is
+  allowed when it carries sales, splits or a cash position.
 - `POST /api/consult` — `{ action: "consult", messages: [...] }`.
   Gemini chat grounded in the live payload (`gemini-3.8-flash`,
   thinking off). Needs `GEMINI_API_KEY` in the environment; without it

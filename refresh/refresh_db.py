@@ -43,6 +43,12 @@ from market_data.names import get_company_name    # noqa: E402
 from market_data.prices import get_price_snapshot  # noqa: E402
 from charts import build_charts                   # noqa: E402
 
+# Sales/splits replay lives with the statement parser so the refresh
+# and the app backend always agree on holdings.
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "backend"))
+import fidelity_pdf                              # noqa: E402
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = os.environ.get("REFRESH_BASE", _HERE)
 DEFAULT_DB = os.environ.get(
@@ -145,21 +151,25 @@ def _refresh_watchlist_dividends(db, yf, tickers):
 
 
 def read_holdings(db):
-    """lots -> {ticker: {shares, cost (cash only), div_reinvested,
-    sector}}, exactly as snapshot.py aggregated CleanData."""
-    holdings = defaultdict(lambda: {"shares": 0.0, "cost": 0.0,
-                                    "div_reinvested": 0.0, "sector": ""})
-    for ticker, shares, price, sector, ptype in db.execute(
-            "SELECT ticker, shares, purchase_price, sector, purchase_type"
-            " FROM lots ORDER BY row_num"):
-        h = holdings[ticker]
-        h["shares"] += shares
-        if (ptype or "").strip().lower() == "dividends":
-            h["div_reinvested"] += shares * price
-        else:
-            h["cost"] += shares * price
-        h["sector"] = (sector or "").strip() or h["sector"]
-    return holdings
+    """lots + splits + matched sales -> {ticker: {shares, cost (cash
+    only, FIFO-reduced by sales), div_reinvested, sector,
+    realized_gain}}. The FIFO/split math is fidelity_pdf.replay, the
+    same code the app backend runs; with no sales/splits recorded
+    this is exactly the old CleanData aggregation. Fully sold
+    tickers keep their realized gain but drop out of holdings."""
+    lots, splits, sales = fidelity_pdf.load_state(db)
+    positions, _ = fidelity_pdf.replay(lots, splits, sales)
+    holdings = {}
+    realized_total = 0.0
+    for ticker, p in positions.items():
+        realized_total += p["realized_gain"]
+        if p["shares"] <= 1e-9:
+            continue
+        holdings[ticker] = {
+            "shares": p["shares"], "cost": p["cost"],
+            "div_reinvested": p["dividend"], "sector": p["sector"],
+            "realized_gain": p["realized_gain"]}
+    return holdings, realized_total
 
 
 def fetch_market(tickers):
@@ -185,7 +195,7 @@ def main():
     no_charts = "--no-charts" in sys.argv
 
     db = sqlite3.connect(db_path)
-    holdings = read_holdings(db)
+    holdings, realized_total = read_holdings(db)
     tickers = sorted(holdings)
     market = fetch_market(tickers)
 
@@ -222,6 +232,7 @@ def main():
             "day_change_pct": day_chg,
             "week_close": m.get("week_close"), "week_change_pct": week_chg,
             "value": value, "gain": gain,
+            "realized_gain": round(h.get("realized_gain", 0.0), 2),
             "dividend_reinvested": round(h["div_reinvested"], 2),
             "gain_pct": round(100 * gain / h["cost"], 2) if h["cost"] else 0.0,
             "graham": m["graham"], "graham_note": m["graham_note"],
@@ -248,6 +259,7 @@ def main():
         "cost_basis": COST_BASIS,
         "total_dividend_reinvested": round(
             sum(p["dividend_reinvested"] for p in positions), 2),
+        "total_realized_gain": round(realized_total, 2),
         "sectors": {k: round(v, 2) for k, v in
                     sorted(sectors.items(), key=lambda kv: -kv[1])},
         "buy_candidates": [p["ticker"] for p in positions

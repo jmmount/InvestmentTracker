@@ -40,6 +40,14 @@ function HoldingCard({ p, isBuyCandidate }) {
             {p.gain >= 0 ? '+' : '−'}{money(Math.abs(p.gain))} ({signedPct(p.gain_pct)})
           </dd>
         </div>
+        {p.realized_gain ? (
+          <div>
+            <dt>Realized</dt>
+            <dd className={p.realized_gain >= 0 ? 'up' : 'down'}>
+              {p.realized_gain >= 0 ? '+' : '−'}{money(Math.abs(p.realized_gain))}
+            </dd>
+          </div>
+        ) : null}
       </dl>
       <p className="holding-foot">
         {p.graham != null ? (
@@ -73,6 +81,14 @@ export default function Portfolio({ data: d, loading }) {
           <span className="stat-label">Cost basis</span>
           <span className="stat-value">{money(d.total_cost)}</span>
         </div>
+        {d.total_realized_gain ? (
+          <div className="stat">
+            <span className="stat-label">Realized gains</span>
+            <span className={d.total_realized_gain >= 0 ? 'stat-value up' : 'stat-value down'}>
+              {d.total_realized_gain >= 0 ? '+' : '−'}{money(Math.abs(d.total_realized_gain))}
+            </span>
+          </div>
+        ) : null}
       </div>
 
       {d.cash && (
