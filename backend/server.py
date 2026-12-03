@@ -109,24 +109,19 @@ def round3(v):
 
 
 def aggregate_lots(db):
-    """lots -> per-ticker {shares, cost (cash only), dividend, sector},
-    in first-appearance order, exactly as Code.gs aggregateLots_."""
-    by_ticker = {}
-    for row in db.execute(
-            "SELECT ticker, shares, purchase_price, sector, purchase_type"
-            " FROM lots ORDER BY row_num"):
-        ticker, shares, price, sector, ptype = row
-        a = by_ticker.setdefault(
-            ticker, {"shares": 0.0, "cost": 0.0, "dividend": 0.0,
-                     "sector": sector})
-        a["shares"] += shares
-        if ptype.strip().lower() == "dividends":
-            a["dividend"] += shares * price
-        else:
-            a["cost"] += shares * price
-        if sector:
-            a["sector"] = sector
-    return by_ticker
+    """lots + splits + matched sales -> per-ticker {shares, cost
+    (cash only, FIFO-reduced by sales), dividend, sector,
+    realized_gain}, in first-appearance order. The FIFO/split math
+    lives in fidelity_pdf.replay so the refresh computes the same
+    numbers. With no sales/splits recorded this is exactly the old
+    Code.gs aggregateLots_ sum."""
+    lots, splits, sales = fidelity_pdf.load_state(db)
+    positions, _ = fidelity_pdf.replay(lots, splits, sales)
+    order = []
+    for lot in lots:
+        if lot["ticker"] not in order:
+            order.append(lot["ticker"])
+    return {t: positions[t] for t in order if t in positions}
 
 
 def cost_adjustment(db):
@@ -158,10 +153,14 @@ def build_payload(db):
     total_value = 0.0
     total_cost = 0.0
     total_dividend = 0.0
+    total_realized = 0.0
     sectors = {}
     market_as_of = None
 
     for ticker, a in by_ticker.items():
+        total_realized += a.get("realized_gain", 0.0)
+        if a["shares"] <= 1e-9:
+            continue  # fully sold — realized gain counted, no position
         m = market.get(ticker)
         if m and m[9] and market_as_of is None:
             market_as_of = m[9]
@@ -197,6 +196,7 @@ def build_payload(db):
             "week_change_pct": m[6] if m else None,
             "value": value,
             "gain": gain,
+            "realized_gain": round2(a.get("realized_gain", 0.0)),
             "dividend_reinvested": round2(a["dividend"]),
             "gain_pct": (None if gain is None or a["cost"] == 0
                          else round2(gain / a["cost"] * 100)),
@@ -224,6 +224,7 @@ def build_payload(db):
                            else round2(total_gain / total_cost * 100)),
         "cost_basis": COST_BASIS,
         "total_dividend_reinvested": round2(total_dividend),
+        "total_realized_gain": round2(total_realized),
         "sectors": sectors,
         "buy_candidates": [p["ticker"] for p in positions if p["below_graham"]],
         "market_as_of": market_as_of,
@@ -323,6 +324,87 @@ def _classify_lots(db, lots):
     return out
 
 
+def _classify_sales(db, sales, new_lots, new_splits):
+    """Read-only preview classification for parsed sales: FIFO-match
+    each candidate against current holdings (DB lots + this
+    statement's new lots, DB splits + this statement's new splits,
+    existing matched sales first) and report the estimated cost
+    basis / realized gain, or why it needs review."""
+    has_tables = fidelity_pdf._table_exists(db, "sales")
+    db_lots, db_splits, db_sales = fidelity_pdf.load_state(db)
+    candidates, out = [], []
+    for sale in sales:
+        key = fidelity_pdf.sale_key(sale)
+        if has_tables and db.execute(
+                "SELECT 1 FROM pdf_imports WHERE txn_key=?",
+                (key,)).fetchone():
+            stored = db.execute(
+                "SELECT status FROM sales WHERE txn_key=?",
+                (key,)).fetchone()
+            status = ("already_imported" if stored and
+                      stored[0] == "matched" else "needs_review")
+            out.append({**sale, "status": status,
+                        "cost_basis": None, "realized_gain": None,
+                        "reason": ("recorded earlier as needs review — "
+                                   "not applied to holdings"
+                                   if status == "needs_review"
+                                   else None)})
+        else:
+            candidates.append((len(out), sale))
+            out.append({**sale, "status": "new", "cost_basis": None,
+                        "realized_gain": None, "reason": None})
+    if candidates:
+        all_sales = db_sales + [s for _, s in candidates]
+        _, outcomes = fidelity_pdf.replay(
+            db_lots + new_lots, db_splits + new_splits, all_sales)
+        for (idx, _), outcome in zip(
+                candidates, outcomes[len(db_sales):]):
+            out[idx]["cost_basis"] = outcome["cost_basis"]
+            out[idx]["realized_gain"] = outcome["realized_gain"]
+            out[idx]["reason"] = outcome["reason"]
+            if outcome["status"] == "needs_review":
+                out[idx]["status"] = "needs_review"
+    return out
+
+
+def _ratio_label(ratio):
+    from fractions import Fraction
+    if ratio is None:
+        return "?"
+    f = Fraction(ratio).limit_denominator(20)
+    return f"{f.numerator}-for-{f.denominator}"
+
+
+def _classify_splits(db, splits):
+    """Read-only: resolve missing ratios by inference, then flag
+    each split new / already-imported / needs-review (unresolvable
+    ratio). Returns (classified, unhandled_entries)."""
+    resolved, unresolved = fidelity_pdf.resolve_split_ratios(
+        db, splits)
+    out, unhandled = [], []
+    for sp in unresolved:
+        unhandled.append({
+            "date": sp["split_date"], "name": sp.get("name") or "",
+            "reason": "split ratio could not be determined — "
+                      "needs review"})
+        out.append({**sp, "status": "needs_review",
+                    "ratio_label": "?", "reason":
+                    "ratio could not be determined"})
+    for sp in resolved:
+        key = fidelity_pdf.split_key(sp)
+        status = "new"
+        if fidelity_pdf._table_exists(db, "splits") and db.execute(
+                "SELECT 1 FROM pdf_imports WHERE txn_key=?",
+                (key,)).fetchone():
+            status = "already_imported"
+        out.append({**sp, "status": status,
+                    "ratio_label": _ratio_label(sp["ratio"]),
+                    "reason": ("ratio inferred from the share-"
+                               "quantity change — uncheck if wrong"
+                               if sp.get("inferred") else None)})
+    return out, unhandled
+
+
 def handle_upload_statement(body, content_type):
     """Parse an uploaded statement PDF and return the preview: every
     lot it would insert, each flagged new / already-imported /
@@ -374,19 +456,30 @@ def handle_upload_statement(body, content_type):
     db = sqlite3.connect(DB_PATH)
     try:
         lots = _classify_lots(db, parsed["lots"])
+        splits, sp_unhandled = _classify_splits(
+            db, parsed.get("splits") or [])
+        new_lots = [{**lot, "row_num": 10 ** 9 + i}
+                    for i, lot in enumerate(parsed["lots"])
+                    if lots[i]["status"] == "new"]
+        new_splits = [sp for sp in splits if sp["status"] == "new"]
+        sales = _classify_sales(db, parsed.get("sales") or [],
+                                new_lots, new_splits)
     finally:
         db.close()
+    unhandled = parsed["unhandled"] + sp_unhandled
     return {"ok": True,
             "statement_period": parsed["statement_period"],
             "filename": filename,
             "lots": lots,
+            "sales": sales,
+            "splits": splits,
             "to_insert": sum(1 for x in lots if x["status"] == "new"),
             "skipped": parsed["skipped"],
-            "unhandled": parsed["unhandled"],
+            "unhandled": unhandled,
             "activity_sections": parsed["activity_sections"],
             "cash": parsed["cash"],
             "cash_note": parsed.get("cash_note"),
-            "needs_review": parsed["needs_review"]}
+            "needs_review": bool(unhandled)}
 
 
 def _valid_lot(raw):
@@ -412,6 +505,46 @@ def _valid_lot(raw):
 
 
 CASH_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _valid_sale(raw):
+    """A confirmed sale, validated like _valid_lot. Proceeds may be
+    omitted (shares x price is used then)."""
+    if not isinstance(raw, dict):
+        return None
+    ticker = raw.get("ticker")
+    date = raw.get("sale_date")
+    shares = raw.get("shares")
+    price = raw.get("sale_price")
+    proceeds = raw.get("proceeds")
+    if (not isinstance(ticker, str) or not TICKER_RE.match(ticker)
+            or not isinstance(date, str) or not LOT_DATE_RE.match(date)
+            or not isinstance(shares, (int, float)) or not shares > 0
+            or not isinstance(price, (int, float)) or not price >= 0
+            or (proceeds is not None and
+                (not isinstance(proceeds, (int, float))
+                 or not proceeds >= 0))):
+        return None
+    return {"ticker": ticker, "sale_date": date,
+            "shares": float(shares), "sale_price": float(price),
+            "proceeds": (float(proceeds) if proceeds is not None
+                         else float(shares) * float(price))}
+
+
+def _valid_split(raw):
+    """A confirmed split: ratio is new shares per old share."""
+    if not isinstance(raw, dict):
+        return None
+    ticker = raw.get("ticker")
+    date = raw.get("split_date")
+    ratio = raw.get("ratio")
+    if (not isinstance(ticker, str) or not TICKER_RE.match(ticker)
+            or not isinstance(date, str) or not LOT_DATE_RE.match(date)
+            or not isinstance(ratio, (int, float)) or not ratio > 0
+            or abs(ratio - 1.0) < 1e-9):
+        return None
+    return {"ticker": ticker, "split_date": date,
+            "ratio": float(ratio)}
 
 
 def _valid_cash(raw):
@@ -441,12 +574,15 @@ def handle_upload_confirm(body):
     statement whose lots are already in the DB)."""
     period = body.get("statement_period")
     raw_lots = body.get("lots")
+    raw_sales = body.get("sales") or []
+    raw_splits = body.get("splits") or []
     if not isinstance(period, str) or not period:
         return {"ok": False, "error": "bad_confirm",
                 "message": "Confirm needs the statement period from the preview."}
     if raw_lots is None:
         raw_lots = []
-    if not isinstance(raw_lots, list):
+    if not isinstance(raw_lots, list) or not isinstance(raw_sales, list) \
+            or not isinstance(raw_splits, list):
         return {"ok": False, "error": "bad_confirm",
                 "message": "Nothing selected to insert."}
     cash = _valid_cash(body.get("cash"))
@@ -454,14 +590,17 @@ def handle_upload_confirm(body):
         return {"ok": False, "error": "bad_confirm",
                 "message": "The cash position failed validation — nothing "
                            "was written."}
-    if not raw_lots and cash is None:
+    if not raw_lots and not raw_sales and not raw_splits \
+            and cash is None:
         return {"ok": False, "error": "bad_confirm",
                 "message": "Nothing selected to insert."}
     lots = [_valid_lot(x) for x in raw_lots]
-    if any(x is None for x in lots):
+    sales = [_valid_sale(x) for x in raw_sales]
+    splits = [_valid_split(x) for x in raw_splits]
+    if any(x is None for x in lots + sales + splits):
         return {"ok": False, "error": "bad_confirm",
-                "message": "A confirmed lot failed validation — nothing "
-                           "was written."}
+                "message": "A confirmed lot, sale or split failed "
+                           "validation — nothing was written."}
     if not DB_PATH.exists():
         return {"ok": False, "error": "no_db",
                 "message": "investments.db not found on this server."}
@@ -471,17 +610,30 @@ def handle_upload_confirm(body):
     try:
         result = fidelity_pdf.ingest(
             str(DB_PATH), {"statement_period": period, "lots": lots,
+                          "sales": sales, "splits": splits,
                           "cash": cash})
     except Exception as e:
         return {"ok": False, "error": "ingest_failed",
                 "message": f"The insert failed: {e}"[:200],
                 "db_backup": backup}
     inserted = result.get("inserted") or []
+    sales_inserted = result.get("sales_inserted") or []
+    splits_inserted = result.get("splits_inserted") or []
     db = sqlite3.connect(DB_PATH)
     try:
         verified = [x for x in inserted if db.execute(
             "SELECT 1 FROM lots WHERE row_num=?",
             (x["row_num"],)).fetchone()]
+        sales_ok = all(
+            x["id"] is None or db.execute(
+                "SELECT 1 FROM sales WHERE id=?",
+                (x["id"],)).fetchone()
+            for x in sales_inserted)
+        splits_ok = all(
+            x["id"] is None or db.execute(
+                "SELECT 1 FROM splits WHERE id=?",
+                (x["id"],)).fetchone()
+            for x in splits_inserted)
         cash_ok = True
         if cash is not None:
             cash_ok = db.execute(
@@ -490,17 +642,21 @@ def handle_upload_confirm(body):
                 (period, cash["balance"])).fetchone() is not None
     finally:
         db.close()
-    if len(verified) != len(inserted) or not cash_ok:
+    if len(verified) != len(inserted) or not cash_ok \
+            or not sales_ok or not splits_ok:
         return {"ok": False, "error": "verify_failed",
-                "message": "The insert reported success but not every lot "
-                           "or the cash position could be found afterwards "
-                           "— the backup is at "
+                "message": "The insert reported success but not every lot, "
+                           "sale, split or the cash position could be "
+                           "found afterwards — the backup is at "
                            f"{backup}. Nothing further was written.",
                 "db_backup": backup}
     return {"ok": True,
             "statement_period": period,
             "inserted": len(verified),
             "inserted_tickers": [x["ticker"] for x in verified],
+            "sales_inserted": sales_inserted,
+            "sales_needs_review": result.get("sales_needs_review") or [],
+            "splits_inserted": splits_inserted,
             "already_imported": len(result.get("already_imported") or []),
             "already_in_db": len(result.get("already_in_db") or []),
             "new_ticker_warnings": result.get("new_ticker_warnings") or [],
