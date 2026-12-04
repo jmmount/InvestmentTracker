@@ -150,7 +150,7 @@ function GripIcon() {
   )
 }
 
-function WatchlistCard({ item, onDelete, onRefresh, busy, dragging, onGripDown, onGripMove, onGripUp, cardRef }) {
+function WatchlistCard({ item, onDelete, onRefresh, busy, dragging, onGripDown, cardRef }) {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [open, setOpen] = useState(false)
   return (
@@ -166,9 +166,7 @@ function WatchlistCard({ item, onDelete, onRefresh, busy, dragging, onGripDown, 
           aria-label={`Drag ${item.ticker} to reorder`}
           title="Drag to reorder"
           onPointerDown={onGripDown}
-          onPointerMove={onGripMove}
-          onPointerUp={onGripUp}
-          onPointerCancel={onGripUp}
+          onContextMenu={(e) => e.preventDefault()}
         >
           <GripIcon />
         </span>
@@ -263,18 +261,21 @@ export default function Watchlist() {
   const dragRef = useRef(null)
   const flipRef = useRef(null) // sibling rects captured before a reorder
 
-  // Drag-to-reorder: grip pointer capture, live reorder as the card
-  // crosses siblings (reading order, so the multi-column grid works
-  // too), edge auto-scroll, and the new order saved on drop. The
-  // dragged card's transform is written straight to the DOM (never
-  // through React state — re-rendering 17 chart cards per pointer
-  // move is what made the first version janky), moves are batched
-  // per animation frame, and siblings glide to their new slots
-  // with a FLIP transition instead of snapping.
+  // Drag-to-reorder: grip pointerdown starts it; move/up listen on
+  // the window natively (pointer capture on the grip proved
+  // unreliable on iOS Safari — the drag died before it started).
+  // Live reorder as the card crosses siblings (reading order, so
+  // the multi-column grid works too), edge auto-scroll, and the new
+  // order saved on drop. The dragged card's transform is written
+  // straight to the DOM (never through React state — re-rendering
+  // 17 chart cards per pointer move is what made the first version
+  // janky), moves are batched per animation frame, and siblings
+  // glide to their new slots with a FLIP transition instead of
+  // snapping. While dragging, a non-passive touchmove listener
+  // stops iOS from scrolling the page out from under the drag.
   function gripDown(e, symbol) {
-    if (busy || !items) return
+    if (busy || !items || dragRef.current) return
     e.preventDefault()
-    e.currentTarget.setPointerCapture(e.pointerId)
     const rects = items.map((i) => {
       const el = cardEls.current.get(i.ticker)
       const r = el ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 }
@@ -282,11 +283,31 @@ export default function Watchlist() {
                cx: r.left + r.width / 2, cy: r.top + r.height / 2 }
     })
     const startIndex = items.findIndex((i) => i.ticker === symbol)
-    dragRef.current = {
+    const d = {
       ticker: symbol, pointerId: e.pointerId,
       startX: e.clientX, startY: e.clientY, lastX: e.clientX, lastY: e.clientY,
       startIndex, rects, shiftX: 0, shiftY: 0, moved: false, raf: 0,
     }
+    dragRef.current = d
+    const onMove = (ev) => {
+      if (ev.pointerId !== d.pointerId) return
+      d.lastX = ev.clientX
+      d.lastY = ev.clientY
+      if (!d.raf) d.raf = requestAnimationFrame(() => { d.raf = 0; applyDrag(d) })
+    }
+    const onUp = (ev) => {
+      if (ev.pointerId !== d.pointerId) return
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+      document.removeEventListener('touchmove', blockScroll, { passive: false })
+      finishDrag(d)
+    }
+    const blockScroll = (ev) => { ev.preventDefault() }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+    document.addEventListener('touchmove', blockScroll, { passive: false })
     setDragTicker(symbol)
   }
 
@@ -364,26 +385,20 @@ export default function Watchlist() {
     if (d) paintDrag(d)
   }, [items])
 
-  function dragMove(e) {
-    const d = dragRef.current
-    if (!d || e.pointerId !== d.pointerId) return
-    d.lastX = e.clientX
-    d.lastY = e.clientY
-    if (!d.raf) {
-      d.raf = requestAnimationFrame(() => { d.raf = 0; applyDrag(d) })
-    }
-  }
-
-  async function dragUp(e) {
-    const d = dragRef.current
-    if (!d || e.pointerId !== d.pointerId) return
+  async function finishDrag(d) {
     if (d.raf) cancelAnimationFrame(d.raf)
     dragRef.current = null
     const el = cardEls.current.get(d.ticker)
     if (el) el.style.transform = ''
     setDragTicker(null)
-    if (!d.moved || !items) return
-    const order = items.map((i) => i.ticker)
+    if (!d.moved) return
+    setItems((prev) => {
+      if (prev) saveOrder(prev.map((i) => i.ticker))
+      return prev
+    })
+  }
+
+  async function saveOrder(order) {
     try {
       const data = await post(REORDER_URL, { tickers: order })
       if (!data.ok) throw new Error(data.message || 'reorder failed')
@@ -560,8 +575,6 @@ export default function Watchlist() {
                 busy={busy}
                 dragging={dragTicker === item.ticker}
                 onGripDown={(e) => gripDown(e, item.ticker)}
-                onGripMove={dragMove}
-                onGripUp={dragUp}
                 cardRef={(el) => {
                   if (el) cardEls.current.set(item.ticker, el)
                   else cardEls.current.delete(item.ticker)
