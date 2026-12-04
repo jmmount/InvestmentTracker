@@ -1208,6 +1208,16 @@ class Handler(SimpleHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def end_headers(self):
+        # index.html must never be served stale: it names the hashed
+        # JS/CSS bundle, and a cached copy silently pins the phone
+        # to an old build (bit us on PR #20 and the watchlist drag).
+        # The hashed assets themselves cache fine.
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html"):
+            self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
     def _json(self, code, obj):
         data = json.dumps(obj).encode()
         self.send_response(code)
