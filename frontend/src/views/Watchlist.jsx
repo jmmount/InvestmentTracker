@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { API_BASE } from '../config.js'
 import { DividendsSection, PriceHistorySection } from '../components/history.jsx'
 import { MiniBars, MiniLine } from '../components/charts.jsx'
@@ -150,17 +150,14 @@ function GripIcon() {
   )
 }
 
-function WatchlistCard({ item, onDelete, onRefresh, busy, dragging, dragOffset, onGripDown, onGripMove, onGripUp, cardRef }) {
+function WatchlistCard({ item, onDelete, onRefresh, busy, dragging, onGripDown, onGripMove, onGripUp, cardRef }) {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [open, setOpen] = useState(false)
   return (
     <article
       className={`holding watchlist-card${dragging ? ' dragging' : ''}`}
       ref={cardRef}
-      style={dragging ? {
-        transform: `translate(${dragOffset.x}px, ${dragOffset.y}px)`,
-        zIndex: 5, position: 'relative',
-      } : undefined}
+      style={dragging ? { zIndex: 5, position: 'relative' } : undefined}
     >
       <div className="watchlist-head">
         <span
@@ -261,13 +258,19 @@ export default function Watchlist() {
   const [ticker, setTicker] = useState('')
   const [busy, setBusy] = useState(false)
   const [formError, setFormError] = useState('')
-  const [drag, setDrag] = useState(null) // {ticker, x, y} transform offset
+  const [dragTicker, setDragTicker] = useState(null)
   const cardEls = useRef(new Map())
   const dragRef = useRef(null)
+  const flipRef = useRef(null) // sibling rects captured before a reorder
 
   // Drag-to-reorder: grip pointer capture, live reorder as the card
   // crosses siblings (reading order, so the multi-column grid works
-  // too), edge auto-scroll, and the new order saved on drop.
+  // too), edge auto-scroll, and the new order saved on drop. The
+  // dragged card's transform is written straight to the DOM (never
+  // through React state — re-rendering 17 chart cards per pointer
+  // move is what made the first version janky), moves are batched
+  // per animation frame, and siblings glide to their new slots
+  // with a FLIP transition instead of snapping.
   function gripDown(e, symbol) {
     if (busy || !items) return
     e.preventDefault()
@@ -282,9 +285,9 @@ export default function Watchlist() {
     dragRef.current = {
       ticker: symbol, pointerId: e.pointerId,
       startX: e.clientX, startY: e.clientY, lastX: e.clientX, lastY: e.clientY,
-      startIndex, rects, shiftX: 0, shiftY: 0, moved: false,
+      startIndex, rects, shiftX: 0, shiftY: 0, moved: false, raf: 0,
     }
-    setDrag({ ticker: symbol, x: 0, y: 0 })
+    setDragTicker(symbol)
   }
 
   function dragTarget(d) {
@@ -304,12 +307,12 @@ export default function Watchlist() {
     return idx
   }
 
-  function dragMove(e) {
-    const d = dragRef.current
-    if (!d || e.pointerId !== d.pointerId) return
-    d.lastX = e.clientX
-    d.lastY = e.clientY
-    applyDrag(d)
+  function paintDrag(d) {
+    const el = cardEls.current.get(d.ticker)
+    if (el) {
+      el.style.transform =
+        `translate3d(${(d.lastX - d.startX) - d.shiftX}px, ${(d.lastY - d.startY) - d.shiftY}px, 0)`
+    }
   }
 
   function applyDrag(d) {
@@ -318,6 +321,11 @@ export default function Watchlist() {
       if (!prev) return prev
       const from = prev.findIndex((i) => i.ticker === d.ticker)
       if (from === -1 || from === target) return prev
+      // FLIP: remember where every sibling sits before the reorder.
+      flipRef.current = new Map([...cardEls.current].map(([t, el]) => {
+        const r = el.getBoundingClientRect()
+        return [t, { left: r.left, top: r.top }]
+      }))
       const next = [...prev]
       const [moved] = next.splice(from, 1)
       next.splice(target, 0, moved)
@@ -328,16 +336,52 @@ export default function Watchlist() {
       d.moved = true
       return next
     })
-    setDrag({ ticker: d.ticker,
-              x: (d.lastX - d.startX) - d.shiftX,
-              y: (d.lastY - d.startY) - d.shiftY })
+    paintDrag(d)
+  }
+
+  // FLIP play: after a reorder renders, slide each sibling from its
+  // old slot to its new one.
+  useLayoutEffect(() => {
+    const before = flipRef.current
+    if (!before) return
+    flipRef.current = null
+    const d = dragRef.current
+    for (const [t, el] of cardEls.current) {
+      if (d && t === d.ticker) continue
+      const old = before.get(t)
+      if (!old) continue
+      const r = el.getBoundingClientRect()
+      const dx = old.left - r.left
+      const dy = old.top - r.top
+      if (!dx && !dy) continue
+      el.style.transition = 'none'
+      el.style.transform = `translate3d(${dx}px, ${dy}px, 0)`
+      el.getBoundingClientRect() // reflow so the transition takes
+      el.style.transition = 'transform 160ms ease'
+      el.style.transform = ''
+      setTimeout(() => { el.style.transition = '' }, 180)
+    }
+    if (d) paintDrag(d)
+  }, [items])
+
+  function dragMove(e) {
+    const d = dragRef.current
+    if (!d || e.pointerId !== d.pointerId) return
+    d.lastX = e.clientX
+    d.lastY = e.clientY
+    if (!d.raf) {
+      d.raf = requestAnimationFrame(() => { d.raf = 0; applyDrag(d) })
+    }
   }
 
   async function dragUp(e) {
     const d = dragRef.current
     if (!d || e.pointerId !== d.pointerId) return
+    if (d.raf) cancelAnimationFrame(d.raf)
     dragRef.current = null
-    setDrag(null)
+    const el = cardEls.current.get(d.ticker)
+    if (el) el.style.transform = ''
+    setDragTicker(null)
     if (!d.moved || !items) return
     const order = items.map((i) => i.ticker)
     try {
@@ -351,18 +395,20 @@ export default function Watchlist() {
 
   // Edge auto-scroll while dragging (long lists on the phone).
   useEffect(() => {
-    if (!drag) return undefined
-    const t = setInterval(() => {
+    if (!dragTicker) return undefined
+    let raf = 0
+    const step = () => {
       const d = dragRef.current
-      if (!d) return
-      const vh = window.innerHeight
-      if (d.lastY < 90) window.scrollBy(0, -14)
-      else if (d.lastY > vh - 90) window.scrollBy(0, 14)
-      else return
-      applyDrag(d)
-    }, 16)
-    return () => clearInterval(t)
-  }, [drag != null])
+      if (d) {
+        const vh = window.innerHeight
+        if (d.lastY < 90) { window.scrollBy(0, -14); applyDrag(d) }
+        else if (d.lastY > vh - 90) { window.scrollBy(0, 14); applyDrag(d) }
+      }
+      raf = requestAnimationFrame(step)
+    }
+    raf = requestAnimationFrame(step)
+    return () => cancelAnimationFrame(raf)
+  }, [dragTicker])
 
   async function load() {
     setLoading(true)
@@ -512,8 +558,7 @@ export default function Watchlist() {
                 onDelete={() => deleteItem(item.ticker)}
                 onRefresh={() => refreshItem(item.ticker)}
                 busy={busy}
-                dragging={drag?.ticker === item.ticker}
-                dragOffset={drag?.ticker === item.ticker ? drag : { x: 0, y: 0 }}
+                dragging={dragTicker === item.ticker}
                 onGripDown={(e) => gripDown(e, item.ticker)}
                 onGripMove={dragMove}
                 onGripUp={dragUp}

@@ -241,7 +241,7 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e3e9ee; w
   cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
 }
 .watchlist-grip:active { cursor: grabbing; color: #5a6a78; }
-.watchlist-card.dragging { box-shadow: 0 12px 28px rgba(16, 24, 32, 0.28); opacity: 0.97; }
+.watchlist-card.dragging { box-shadow: 0 12px 28px rgba(16, 24, 32, 0.28); opacity: 0.97; will-change: transform; }
 .watchlist-drag-hint { margin: 0 0 10px; font-size: 0.85rem; }
 .watchlist-toggle-main { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
 .watchlist-toggle-main .holding-name { margin: 0; min-height: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
