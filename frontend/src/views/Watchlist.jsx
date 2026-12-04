@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { API_BASE } from '../config.js'
 import { DividendsSection, PriceHistorySection } from '../components/history.jsx'
 import { MiniBars, MiniLine } from '../components/charts.jsx'
@@ -25,6 +25,7 @@ import { MiniBars, MiniLine } from '../components/charts.jsx'
 // DB but no longer shown on the card.
 const WATCHLIST_URL = `${API_BASE}/api/watchlist`
 const REFRESH_URL = `${API_BASE}/api/watchlist/refresh`
+const REORDER_URL = `${API_BASE}/api/watchlist/reorder`
 
 const METRIC_ORDER = [
   'current_ratio',
@@ -139,24 +140,55 @@ function MetricRow({ metric, chart }) {
   )
 }
 
-function WatchlistCard({ item, onDelete, onRefresh, busy }) {
+function GripIcon() {
+  return (
+    <svg width="12" height="20" viewBox="0 0 12 20" aria-hidden="true">
+      {[3, 10, 17].map((cy) => [3, 9].map((cx) => (
+        <circle key={`${cx}-${cy}`} cx={cx} cy={cy} r="1.8" fill="currentColor" />
+      )))}
+    </svg>
+  )
+}
+
+function WatchlistCard({ item, onDelete, onRefresh, busy, dragging, dragOffset, onGripDown, onGripMove, onGripUp, cardRef }) {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [open, setOpen] = useState(false)
   return (
-    <article className="holding watchlist-card">
-      <button
-        type="button"
-        className="watchlist-toggle"
-        onClick={() => setOpen(!open)}
-        aria-expanded={open}
-      >
-        <span className="watchlist-toggle-main">
-          <span className="holding-ticker">{item.ticker}</span>
-          <span className="holding-name">{item.name}</span>
-          {item.sector && <span className="watchlist-sector">{item.sector}</span>}
+    <article
+      className={`holding watchlist-card${dragging ? ' dragging' : ''}`}
+      ref={cardRef}
+      style={dragging ? {
+        transform: `translate(${dragOffset.x}px, ${dragOffset.y}px)`,
+        zIndex: 5, position: 'relative',
+      } : undefined}
+    >
+      <div className="watchlist-head">
+        <span
+          className="watchlist-grip"
+          role="button"
+          aria-label={`Drag ${item.ticker} to reorder`}
+          title="Drag to reorder"
+          onPointerDown={onGripDown}
+          onPointerMove={onGripMove}
+          onPointerUp={onGripUp}
+          onPointerCancel={onGripUp}
+        >
+          <GripIcon />
         </span>
-        <span className="watchlist-chevron" aria-hidden="true">{open ? '▾' : '▸'}</span>
-      </button>
+        <button
+          type="button"
+          className="watchlist-toggle"
+          onClick={() => setOpen(!open)}
+          aria-expanded={open}
+        >
+          <span className="watchlist-toggle-main">
+            <span className="holding-ticker">{item.ticker}</span>
+            <span className="holding-name">{item.name}</span>
+            {item.sector && <span className="watchlist-sector">{item.sector}</span>}
+          </span>
+          <span className="watchlist-chevron" aria-hidden="true">{open ? '▾' : '▸'}</span>
+        </button>
+      </div>
       {open && (
         <div className="watchlist-detail">
           <div className="watchlist-detail-actions">
@@ -229,6 +261,108 @@ export default function Watchlist() {
   const [ticker, setTicker] = useState('')
   const [busy, setBusy] = useState(false)
   const [formError, setFormError] = useState('')
+  const [drag, setDrag] = useState(null) // {ticker, x, y} transform offset
+  const cardEls = useRef(new Map())
+  const dragRef = useRef(null)
+
+  // Drag-to-reorder: grip pointer capture, live reorder as the card
+  // crosses siblings (reading order, so the multi-column grid works
+  // too), edge auto-scroll, and the new order saved on drop.
+  function gripDown(e, symbol) {
+    if (busy || !items) return
+    e.preventDefault()
+    e.currentTarget.setPointerCapture(e.pointerId)
+    const rects = items.map((i) => {
+      const el = cardEls.current.get(i.ticker)
+      const r = el ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 }
+      return { ticker: i.ticker, left: r.left, top: r.top, width: r.width, height: r.height,
+               cx: r.left + r.width / 2, cy: r.top + r.height / 2 }
+    })
+    const startIndex = items.findIndex((i) => i.ticker === symbol)
+    dragRef.current = {
+      ticker: symbol, pointerId: e.pointerId,
+      startX: e.clientX, startY: e.clientY, lastX: e.clientX, lastY: e.clientY,
+      startIndex, rects, shiftX: 0, shiftY: 0, moved: false,
+    }
+    setDrag({ ticker: symbol, x: 0, y: 0 })
+  }
+
+  function dragTarget(d) {
+    // Insertion index for the dragged card's center, in reading
+    // order over the rects captured at drag start.
+    const r0 = d.rects[d.startIndex]
+    const cx = r0.cx + (d.lastX - d.startX)
+    const cy = r0.cy + (d.lastY - d.startY)
+    const others = d.rects.filter((r) => r.ticker !== d.ticker)
+    let idx = others.length
+    for (let i = 0; i < others.length; i++) {
+      const r = others[i]
+      const rowBand = Math.max(r.height, r0.height) / 2
+      const before = cy < r.cy - rowBand || (Math.abs(cy - r.cy) <= rowBand && cx < r.cx)
+      if (before) { idx = i; break }
+    }
+    return idx
+  }
+
+  function dragMove(e) {
+    const d = dragRef.current
+    if (!d || e.pointerId !== d.pointerId) return
+    d.lastX = e.clientX
+    d.lastY = e.clientY
+    applyDrag(d)
+  }
+
+  function applyDrag(d) {
+    const target = dragTarget(d)
+    setItems((prev) => {
+      if (!prev) return prev
+      const from = prev.findIndex((i) => i.ticker === d.ticker)
+      if (from === -1 || from === target) return prev
+      const next = [...prev]
+      const [moved] = next.splice(from, 1)
+      next.splice(target, 0, moved)
+      const slotFrom = d.rects[d.startIndex]
+      const slotTo = d.rects[target]
+      d.shiftX = slotTo.left - slotFrom.left
+      d.shiftY = slotTo.top - slotFrom.top
+      d.moved = true
+      return next
+    })
+    setDrag({ ticker: d.ticker,
+              x: (d.lastX - d.startX) - d.shiftX,
+              y: (d.lastY - d.startY) - d.shiftY })
+  }
+
+  async function dragUp(e) {
+    const d = dragRef.current
+    if (!d || e.pointerId !== d.pointerId) return
+    dragRef.current = null
+    setDrag(null)
+    if (!d.moved || !items) return
+    const order = items.map((i) => i.ticker)
+    try {
+      const data = await post(REORDER_URL, { tickers: order })
+      if (!data.ok) throw new Error(data.message || 'reorder failed')
+    } catch (err) {
+      setFormError('Could not save the new order — restored the saved order.')
+      load()
+    }
+  }
+
+  // Edge auto-scroll while dragging (long lists on the phone).
+  useEffect(() => {
+    if (!drag) return undefined
+    const t = setInterval(() => {
+      const d = dragRef.current
+      if (!d) return
+      const vh = window.innerHeight
+      if (d.lastY < 90) window.scrollBy(0, -14)
+      else if (d.lastY > vh - 90) window.scrollBy(0, 14)
+      else return
+      applyDrag(d)
+    }, 16)
+    return () => clearInterval(t)
+  }, [drag != null])
 
   async function load() {
     setLoading(true)
@@ -270,7 +404,7 @@ export default function Watchlist() {
       setTicker('')
       setItems((prev) => {
         const rest = (prev || []).filter((i) => i.ticker !== data.item.ticker)
-        return [data.item, ...rest]
+        return [...rest, data.item]
       })
     } catch (err) {
       setFormError('Could not reach the backend. Start it with python3 backend/server.py and refresh.')
@@ -368,17 +502,29 @@ export default function Watchlist() {
         <p className="muted">No tickers on the watchlist yet — add one above.</p>
       )}
       {!loading && !error && items && items.length > 0 && (
-        <div className="holdings">
-          {items.map((item) => (
-            <WatchlistCard
-              key={item.ticker}
-              item={item}
-              onDelete={() => deleteItem(item.ticker)}
-              onRefresh={() => refreshItem(item.ticker)}
-              busy={busy}
-            />
-          ))}
-        </div>
+        <>
+          <p className="muted watchlist-drag-hint">Drag a card's grip to reorder — the app remembers your order.</p>
+          <div className="holdings">
+            {items.map((item) => (
+              <WatchlistCard
+                key={item.ticker}
+                item={item}
+                onDelete={() => deleteItem(item.ticker)}
+                onRefresh={() => refreshItem(item.ticker)}
+                busy={busy}
+                dragging={drag?.ticker === item.ticker}
+                dragOffset={drag?.ticker === item.ticker ? drag : { x: 0, y: 0 }}
+                onGripDown={(e) => gripDown(e, item.ticker)}
+                onGripMove={dragMove}
+                onGripUp={dragUp}
+                cardRef={(el) => {
+                  if (el) cardEls.current.set(item.ticker, el)
+                  else cardEls.current.delete(item.ticker)
+                }}
+              />
+            ))}
+          </div>
+        </>
       )}
       <p className="footnote">
         Source: SEC EDGAR — the fundamentals on each card are

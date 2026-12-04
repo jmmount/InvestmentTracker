@@ -44,6 +44,9 @@ Endpoints:
                                    them (idempotent: re-adding returns
                                    the existing item)
   POST /api/watchlist/refresh    -> { ticker } — re-fetch EDGAR and
+  POST /api/watchlist/reorder    -> { tickers: [...] } — save Jason's
+                                    drag-to-reorder card positions
+                                    (watchlist.sort_order)
                                    recompute the stored metrics
   DELETE /api/watchlist?ticker=X -> remove the ticker and its cached
                                    metrics
@@ -825,18 +828,33 @@ WATCHLIST_CITATION = {
 def ensure_watchlist_tables(db):
     """Create the watchlist tables on first use. Backup first: creating
     tables is a structural change (DB-care rule). The cached metric
-    series are re-fetchable from EDGAR, so one backup covers it."""
+    series are re-fetchable from EDGAR, so one backup covers it.
+    Also migrates in sort_order (Jason's drag-to-reorder positions)
+    on an existing watchlist, backfilled in today's display order
+    (ticker) so nothing visibly moves until he drags a card."""
     has = db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table'"
         " AND name='watchlist'").fetchone() is not None
     if has:
+        cols = {r[1] for r in db.execute("PRAGMA table_info(watchlist)")}
+        if "sort_order" not in cols:
+            backup = (str(DB_PATH) + ".bak-watchlist-order-"
+                      + datetime.now(ET).strftime("%Y%m%d-%H%M%S"))
+            shutil.copyfile(DB_PATH, backup)
+            with db:
+                db.execute("ALTER TABLE watchlist"
+                           " ADD COLUMN sort_order INTEGER")
+                for i, (t,) in enumerate(db.execute(
+                        "SELECT ticker FROM watchlist ORDER BY ticker")):
+                    db.execute("UPDATE watchlist SET sort_order=?"
+                               " WHERE ticker=?", (i, t))
         return
     backup = (str(DB_PATH) + ".bak-watchlist-"
               + datetime.now(ET).strftime("%Y%m%d-%H%M%S"))
     shutil.copyfile(DB_PATH, backup)
     db.execute("CREATE TABLE IF NOT EXISTS watchlist ("
                "ticker TEXT PRIMARY KEY, cik INTEGER NOT NULL,"
-               " added_at TEXT NOT NULL)")
+               " added_at TEXT NOT NULL, sort_order INTEGER)")
     db.execute("CREATE TABLE IF NOT EXISTS watchlist_metrics ("
                "ticker TEXT PRIMARY KEY, name TEXT NOT NULL,"
                " edgar_url TEXT NOT NULL, fetched_at TEXT NOT NULL,"
@@ -1013,7 +1031,8 @@ def handle_watchlist_list():
     try:
         ensure_watchlist_tables(db)
         items = [_watchlist_item(db, t, c) for t, c in db.execute(
-            "SELECT ticker, cik FROM watchlist ORDER BY ticker")]
+            "SELECT ticker, cik FROM watchlist"
+            " ORDER BY sort_order IS NULL, sort_order, ticker")]
     finally:
         db.close()
     return {"ok": True, "items": items, "citation": WATCHLIST_CITATION}
@@ -1057,8 +1076,12 @@ def handle_watchlist_add(body):
             return {"ok": False, "error": e.code, "message": e.message}
         now = datetime.now(ET).strftime("%Y-%m-%d %H:%M %Z")
         with db:
-            db.execute("INSERT INTO watchlist VALUES (?,?,?)",
-                       (ticker, cik, now))
+            db.execute(
+                "INSERT INTO watchlist (ticker, cik, added_at,"
+                " sort_order) VALUES (?,?,?,"
+                " (SELECT COALESCE(MAX(sort_order), -1) + 1"
+                "  FROM watchlist))",
+                (ticker, cik, now))
             db.execute("INSERT OR REPLACE INTO watchlist_metrics"
                        " VALUES (?,?,?,?,?,?)",
                        (ticker, _watchlist_name(
@@ -1106,6 +1129,47 @@ def handle_watchlist_refresh(body):
                         json.dumps(computed["metrics"]),
                         json.dumps(computed["notes"]), ticker))
         return {"ok": True, "item": _watchlist_item(db, ticker, row[0])}
+    finally:
+        db.close()
+
+
+def handle_watchlist_reorder(body):
+    """Save Jason's drag-to-reorder card positions: {tickers: [...]}
+    in display order. Tickers missing from the list (e.g. added on
+    another device mid-drag) keep their relative order after the
+    listed ones. Returns the saved order, re-read from the DB."""
+    tickers = body.get("tickers")
+    if not isinstance(tickers, list) or not tickers or any(
+            not isinstance(t, str) or not TICKER_RE.match(t.strip().upper())
+            for t in tickers):
+        return {"ok": False, "error": "bad_order",
+                "message": "Reorder needs the tickers in display order."}
+    tickers = [t.strip().upper() for t in tickers]
+    if len(set(tickers)) != len(tickers):
+        return {"ok": False, "error": "bad_order",
+                "message": "Reorder list has a duplicate ticker."}
+    if not DB_PATH.exists():
+        return _no_db()
+    db = sqlite3.connect(DB_PATH)
+    try:
+        ensure_watchlist_tables(db)
+        current = [t for (t,) in db.execute(
+            "SELECT ticker FROM watchlist"
+            " ORDER BY sort_order IS NULL, sort_order, ticker")]
+        known = set(current)
+        ordered = [t for t in tickers if t in known]
+        ordered += [t for t in current if t not in set(ordered)]
+        with db:
+            for i, t in enumerate(ordered):
+                db.execute("UPDATE watchlist SET sort_order=?"
+                           " WHERE ticker=?", (i, t))
+        saved = [t for (t,) in db.execute(
+            "SELECT ticker FROM watchlist ORDER BY sort_order")]
+        if saved != ordered:
+            return {"ok": False, "error": "verify_failed",
+                    "message": "The new order did not stick — "
+                               "nothing was changed."}
+        return {"ok": True, "tickers": saved}
     finally:
         db.close()
 
@@ -1196,6 +1260,13 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception:
                 return self._json(200, {"ok": False, "error": "bad_json"})
             return self._json(200, handle_watchlist_refresh(body))
+        if parsed.path == "/api/watchlist/reorder":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                return self._json(200, {"ok": False, "error": "bad_json"})
+            return self._json(200, handle_watchlist_reorder(body))
         return self._json(404, {"ok": False, "error": "unknown_path"})
 
     def do_DELETE(self):
