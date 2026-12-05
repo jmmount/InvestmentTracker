@@ -25,6 +25,7 @@ import { MiniBars, MiniLine } from '../components/charts.jsx'
 // DB but no longer shown on the card.
 const WATCHLIST_URL = `${API_BASE}/api/watchlist`
 const REFRESH_URL = `${API_BASE}/api/watchlist/refresh`
+const REFRESH_STATUS_URL = `${API_BASE}/api/refresh-status`
 const REORDER_URL = `${API_BASE}/api/watchlist/reorder`
 
 const METRIC_ORDER = [
@@ -257,6 +258,8 @@ export default function Watchlist() {
   const [busy, setBusy] = useState(false)
   const [formError, setFormError] = useState('')
   const [dragTicker, setDragTicker] = useState(null)
+  const [refreshing, setRefreshing] = useState(false)
+  const pollRef = useRef(null)
   const cardEls = useRef(new Map())
   const dragRef = useRef(null)
   const flipRef = useRef(null) // sibling rects captured before a reorder
@@ -425,22 +428,66 @@ export default function Watchlist() {
     return () => cancelAnimationFrame(raf)
   }, [dragTicker])
 
-  async function load() {
-    setLoading(true)
-    setError('')
+  async function load(quiet = false) {
+    if (!quiet) {
+      setLoading(true)
+      setError('')
+    }
     try {
       const res = await fetch(WATCHLIST_URL)
       const data = await res.json()
       if (!data.ok) throw new Error(data.message || 'The watchlist failed to load.')
       setItems(data.items || [])
     } catch (err) {
-      setError(String(err.message || err))
+      if (!quiet) setError(String(err.message || err))
     } finally {
-      setLoading(false)
+      if (!quiet) setLoading(false)
     }
   }
 
-  useEffect(() => { load() }, [])
+  // Adding a ticker kicks a full data refresh on the backend; poll
+  // its status and reload the cards when it lands, so the new card's
+  // price, Graham number and dividends appear without a manual
+  // refresh. Also picks up a refresh already running on page load
+  // (the 4:30 runs, or an add from another device).
+  function stopPolling() {
+    if (pollRef.current) {
+      clearInterval(pollRef.current)
+      pollRef.current = null
+    }
+  }
+
+  function startPolling() {
+    stopPolling()
+    pollRef.current = setInterval(async () => {
+      try {
+        const res = await fetch(REFRESH_STATUS_URL)
+        const data = await res.json()
+        if (!data.running) {
+          stopPolling()
+          setRefreshing(false)
+          load(true)
+        }
+      } catch {
+        stopPolling()
+        setRefreshing(false)
+      }
+    }, 3000)
+  }
+
+  useEffect(() => {
+    load()
+    fetch(REFRESH_STATUS_URL)
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.running) {
+          setRefreshing(true)
+          startPolling()
+        }
+      })
+      .catch(() => {})
+    return stopPolling
+  }, [])
 
   async function post(url, body) {
     const res = await fetch(url, {
@@ -467,6 +514,10 @@ export default function Watchlist() {
         const rest = (prev || []).filter((i) => i.ticker !== data.item.ticker)
         return [...rest, data.item]
       })
+      if (!data.already) {
+        setRefreshing(true)
+        startPolling()
+      }
     } catch (err) {
       setFormError('Could not reach the backend. Start it with python3 backend/server.py and refresh.')
     } finally {
@@ -547,6 +598,11 @@ export default function Watchlist() {
         <button type="submit" disabled={busy || !ticker.trim()}>Add</button>
       </form>
       {formError && <p className="error">{formError}</p>}
+      {refreshing && (
+        <p className="muted" role="status">
+          Refreshing prices, Graham numbers and dividends…
+        </p>
+      )}
       {loading && <p className="muted">Loading the watchlist…</p>}
       {error && !loading && (
         <section className="card">
