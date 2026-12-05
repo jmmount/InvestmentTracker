@@ -14,6 +14,10 @@ read from sync_meta; see cost_adjustment().
 
 Endpoints:
   GET  /api/portfolio            -> the doGet payload (same shape)
+  GET  /api/dividends            -> reinvested dividends received,
+                                   per ticker per calendar year of
+                                   the lot date, with per-year and
+                                   all-time totals (read-only)
   POST /api/upload-statement     -> multipart Fidelity statement PDF;
                                    parses it and returns the lots it
                                    would insert plus the core cash
@@ -1024,6 +1028,60 @@ def _no_db():
             "message": "investments.db not found on this server."}
 
 
+def _lot_year(date_str):
+    """Calendar year of a lot date. Lots carry M/D/YYYY; tolerate ISO."""
+    s = (date_str or "").strip()
+    if len(s) >= 5 and s[:4].isdigit() and s[4] == "-":
+        return int(s[:4])
+    tail = s[-4:]
+    return int(tail) if tail.isdigit() else None
+
+
+def handle_dividends():
+    """Dividends received: reinvested-dividend lots aggregated per
+    ticker per calendar year. Amount = shares x price (the amount
+    reinvested). Mutual-fund distributions are dividend lots too and
+    are included, labelled by ticker. Read-only."""
+    if not DB_PATH.exists():
+        return {"ok": False, "error": "investments.db not found"}
+    db = sqlite3.connect(DB_PATH)
+    try:
+        names = {t: (n, sec) for t, n, sec in db.execute(
+            "SELECT ticker, name, sector FROM tickers")}
+        by_year = {}
+        for ticker, pdate, shares, price in db.execute(
+                "SELECT ticker, purchase_date, shares, purchase_price "
+                "FROM lots WHERE purchase_type = 'Dividends'"):
+            year = _lot_year(pdate)
+            if year is None or shares is None or price is None:
+                continue
+            name, sector = names.get(ticker, (ticker, ""))
+            slot = by_year.setdefault(year, {}).setdefault(ticker, {
+                "ticker": ticker, "name": name, "sector": sector,
+                "amount": 0.0, "count": 0})
+            slot["amount"] += shares * price
+            slot["count"] += 1
+    finally:
+        db.close()
+    years = sorted(by_year, reverse=True)
+    out_years, totals, all_rows = {}, {}, {}
+    for year in years:
+        rows = sorted(by_year[year].values(), key=lambda r: -r["amount"])
+        totals[str(year)] = round2(sum(r["amount"] for r in rows))
+        for r in rows:
+            a = all_rows.setdefault(r["ticker"], dict(r, amount=0.0, count=0))
+            a["amount"] += r["amount"]
+            a["count"] += r["count"]
+            r["amount"] = round2(r["amount"])
+        out_years[str(year)] = rows
+    all_list = sorted(all_rows.values(), key=lambda r: -r["amount"])
+    totals["all"] = round2(sum(r["amount"] for r in all_list))
+    for r in all_list:
+        r["amount"] = round2(r["amount"])
+    return {"ok": True, "years": years, "by_year": out_years,
+            "all": all_list, "totals": totals}
+
+
 def handle_watchlist_list():
     if not DB_PATH.exists():
         return _no_db()
@@ -1292,6 +1350,8 @@ class Handler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/api/watchlist":
             return self._json(200, handle_watchlist_list())
+        if parsed.path == "/api/dividends":
+            return self._json(200, handle_dividends())
         if parsed.path == "/api/portfolio":
             if not DB_PATH.exists():
                 return self._json(500, {

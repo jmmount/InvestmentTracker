@@ -128,6 +128,9 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e3e9ee; w
 .gainbar-fill.pos { background: #178a4c; }
 .gainbar-fill.neg { background: #c0392b; }
 .gainbar-value { text-align: right; font-weight: 700; }
+.divbar-fill { position: absolute; left: 0; top: 2px; bottom: 2px; border-radius: 3px; min-width: 2px; }
+.div-tabs { flex-wrap: wrap; }
+.div-total { font-size: 1.05rem; margin: 0 0 12px; }
 .up { color: #178a4c; }
 .down { color: #c0392b; }
 
