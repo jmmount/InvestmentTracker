@@ -46,7 +46,15 @@ Endpoints:
                                    its CIK, fetch its EDGAR facts,
                                    compute the seven metrics and store
                                    them (idempotent: re-adding returns
-                                   the existing item)
+                                   the existing item). A genuinely new
+                                   ticker also kicks refresh_db.py in
+                                   the background so its price, Graham
+                                   number and dividends land at once
+                                   instead of at the next 4:30 run
+  GET  /api/refresh-status       -> whether a refresh_db.py run (cron
+                                   or watchlist-triggered) is in
+                                   flight, and when the data was last
+                                   refreshed
   POST /api/watchlist/refresh    -> { ticker } — re-fetch EDGAR and
   POST /api/watchlist/reorder    -> { tickers: [...] } — save Jason's
                                     drag-to-reorder card positions
@@ -67,8 +75,15 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import threading
+
+try:
+    import fcntl
+except ImportError:  # non-Unix: lock-held detection just reports False
+    fcntl = None
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -83,6 +98,10 @@ import edgar
 HERE = Path(__file__).parent
 DIST = HERE.parent / "frontend" / "dist"
 DB_PATH = HERE / "investments.db"
+REFRESH_DIR = HERE.parent / "refresh"
+REFRESH_SCRIPT = REFRESH_DIR / "refresh_db.py"
+REFRESH_LOG = REFRESH_DIR / "refresh.log"
+REFRESH_LOCK_FILE = REFRESH_DIR / ".refresh.lock"
 ET = ZoneInfo("America/New_York")
 COST_BASIS = ("cash purchases only; reinvested dividends excluded "
               "(Jason, 2026-11-12)")
@@ -1082,6 +1101,118 @@ def handle_dividends():
             "all": all_list, "totals": totals}
 
 
+# --- watchlist-triggered refresh -------------------------------------
+# Adding a watchlist ticker kicks refresh_db.py so the new card gets
+# its price, Graham number and dividends immediately instead of at
+# the next 4:30 AM/PM cron run. One refresh at a time: refresh_db.py
+# itself holds an flock (refresh/.refresh.lock) for the whole run,
+# so a triggered run and a cron run serialize instead of colliding.
+# Adds that land while a run is in flight coalesce into a single
+# follow-up run, so the newest ticker is still covered.
+_refresh_state_lock = threading.Lock()
+_refresh_state = {"running": False, "pending": False,
+                  "last_finished_at": None, "last_ok": None}
+
+
+def _refresh_python():
+    """Interpreter for refresh_db.py: the cron venv when present (it
+    carries yfinance), else this interpreter. REFRESH_PYTHON wins."""
+    override = os.environ.get("REFRESH_PYTHON")
+    if override:
+        return override
+    venv = Path.home() / ".venvs" / "tracker-refresh" / "bin" / "python"
+    return str(venv) if venv.exists() else sys.executable
+
+
+def _run_refresh_once():
+    stamp = datetime.now(ET).strftime("%Y-%m-%d %H:%M %Z")
+    try:
+        with open(REFRESH_LOG, "a", encoding="utf-8") as log:
+            log.write(f"\n[{stamp}] watchlist-triggered refresh\n")
+            log.flush()
+            proc = subprocess.run(
+                [_refresh_python(), str(REFRESH_SCRIPT),
+                 "--db", str(DB_PATH)],
+                cwd=str(REFRESH_DIR), stdout=log,
+                stderr=subprocess.STDOUT)
+        return proc.returncode == 0
+    except Exception as e:  # a refresh failure never breaks the app
+        try:
+            with open(REFRESH_LOG, "a", encoding="utf-8") as log:
+                log.write(f"[{stamp}] watchlist-triggered refresh "
+                          f"failed to start: {e}\n")
+        except OSError:
+            pass
+        return False
+
+
+def _refresh_worker():
+    while True:
+        ok = _run_refresh_once()
+        with _refresh_state_lock:
+            _refresh_state["last_finished_at"] = (
+                datetime.now(ET).strftime("%Y-%m-%d %H:%M %Z"))
+            _refresh_state["last_ok"] = ok
+            if _refresh_state["pending"]:
+                _refresh_state["pending"] = False
+                continue
+            _refresh_state["running"] = False
+            return
+
+
+def trigger_refresh():
+    """Start a refresh now; if one is running, queue one follow-up."""
+    with _refresh_state_lock:
+        if _refresh_state["running"]:
+            _refresh_state["pending"] = True
+            return "queued"
+        _refresh_state["running"] = True
+    threading.Thread(target=_refresh_worker, daemon=True).start()
+    return "started"
+
+
+def _refresh_lock_held():
+    """True while any refresh_db.py (triggered or cron) holds the flock."""
+    if fcntl is None:
+        return False
+    try:
+        fd = os.open(REFRESH_LOCK_FILE, os.O_CREAT | os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def handle_refresh_status():
+    with _refresh_state_lock:
+        state = dict(_refresh_state)
+    last_refreshed_at = None
+    if DB_PATH.exists():
+        db = sqlite3.connect(DB_PATH)
+        try:
+            row = db.execute(
+                "SELECT value FROM sync_meta"
+                " WHERE key='last_refreshed_at'").fetchone()
+            last_refreshed_at = row[0] if row else None
+        except sqlite3.Error:
+            last_refreshed_at = None
+        finally:
+            db.close()
+    return {"ok": True,
+            "running": state["running"] or _refresh_lock_held(),
+            "pending": state["pending"],
+            "last_refreshed_at": last_refreshed_at,
+            "last_finished_at": state["last_finished_at"],
+            "last_ok": state["last_ok"]}
+
+
 def handle_watchlist_list():
     if not DB_PATH.exists():
         return _no_db()
@@ -1147,7 +1278,9 @@ def handle_watchlist_add(body):
                         computed["edgar_url"], now,
                         json.dumps(computed["metrics"]),
                         json.dumps(computed["notes"])))
-        return {"ok": True, "item": _watchlist_item(db, ticker, cik)}
+        refresh = trigger_refresh()
+        return {"ok": True, "refresh": refresh,
+                "item": _watchlist_item(db, ticker, cik)}
     finally:
         db.close()
 
@@ -1350,6 +1483,8 @@ class Handler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/api/watchlist":
             return self._json(200, handle_watchlist_list())
+        if parsed.path == "/api/refresh-status":
+            return self._json(200, handle_refresh_status())
         if parsed.path == "/api/dividends":
             return self._json(200, handle_dividends())
         if parsed.path == "/api/portfolio":

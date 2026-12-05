@@ -22,6 +22,7 @@ frozen, stored in sync_meta so the app backend reads the same value.
 
     python3 refresh_db.py [--db PATH] [--no-charts]
 """
+import fcntl
 import json
 import math
 import os
@@ -188,7 +189,22 @@ def fetch_market(tickers):
     return market
 
 
+_refresh_lock_fd = None
+
+
+def _acquire_refresh_lock():
+    """Serialize refreshes: hold an flock for the whole run so the
+    twice-daily cron and a watchlist-triggered run (backend/server.py
+    kicks this script when a ticker is added) never write the DB at
+    the same time. A second invocation waits its turn, then runs
+    normally — its data is the same either way."""
+    global _refresh_lock_fd
+    _refresh_lock_fd = open(os.path.join(_HERE, ".refresh.lock"), "a+")
+    fcntl.flock(_refresh_lock_fd, fcntl.LOCK_EX)
+
+
 def main():
+    _acquire_refresh_lock()
     db_path = DEFAULT_DB
     if "--db" in sys.argv:
         db_path = sys.argv[sys.argv.index("--db") + 1]
