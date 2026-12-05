@@ -127,6 +127,31 @@ export function GainBars({ positions }) {
   )
 }
 
+// Horizontal bars of dividends received per ticker for one period
+// (a calendar year, or all time). Rows arrive sorted by amount
+// descending; every amount is labelled in place — no tooltip to
+// chase on the phone. Bars take the sector colours of the donut.
+export function DividendBars({ rows }) {
+  if (!rows || !rows.length) return null
+  const max = Math.max(...rows.map((r) => r.amount), 0.01)
+  return (
+    <div className="gainbars">
+      {rows.map((r) => (
+        <div className="gainbar-row" key={r.ticker}>
+          <span className="gainbar-ticker">{r.ticker}</span>
+          <span className="gainbar-track">
+            <span
+              className="divbar-fill"
+              style={{ width: `${(r.amount / max) * 100}%`, background: sectorColor(r.sector) }}
+            />
+          </span>
+          <span className="gainbar-value">${r.amount.toFixed(2)}</span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 // Line graph of the portfolio's total value over time. history is
 // [{date: 'YYYY-MM-DD', value}] ascending, one point per daily snapshot.
 export function HistoryChart({ history }) {

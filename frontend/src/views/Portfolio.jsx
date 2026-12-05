@@ -1,4 +1,6 @@
-import { DonutChart, GainBars, HistoryChart, MarginBars, sectorColor } from '../components/charts.jsx'
+import { useEffect, useState } from 'react'
+import { API_BASE } from '../config.js'
+import { DividendBars, DonutChart, GainBars, HistoryChart, MarginBars, sectorColor } from '../components/charts.jsx'
 import { PriceHistorySection } from '../components/history.jsx'
 
 const money = (v, digits = 2) =>
@@ -62,6 +64,56 @@ function HoldingCard({ p, isBuyCandidate }) {
   )
 }
 
+// Dividends received, by ticker, filterable by calendar year (or
+// all time). Data: GET /api/dividends — reinvested-dividend lots
+// aggregated per ticker per year of the lot date. The card hides
+// itself if the endpoint does not answer.
+function DividendsCard() {
+  const [data, setData] = useState(null)
+  const [period, setPeriod] = useState('all')
+  useEffect(() => {
+    fetch(`${API_BASE}/api/dividends`)
+      .then((r) => r.json())
+      .then((d) => { if (d && d.ok) setData(d) })
+      .catch(() => {})
+  }, [])
+  if (!data) return null
+  const rows = period === 'all' ? data.all : data.by_year[period] || []
+  const total = data.totals[period] ?? 0
+  return (
+    <div className="card history-card">
+      <h2>Dividends received</h2>
+      <div className="tabs div-tabs" role="group" aria-label="Dividend period">
+        <button
+          type="button"
+          className={period === 'all' ? 'tab active' : 'tab'}
+          onClick={() => setPeriod('all')}
+        >All time</button>
+        {data.years.map((y) => (
+          <button
+            key={y}
+            type="button"
+            className={period === String(y) ? 'tab active' : 'tab'}
+            onClick={() => setPeriod(String(y))}
+          >{y}</button>
+        ))}
+      </div>
+      <p className="div-total">
+        Total received: <strong>{money(total)}</strong>
+      </p>
+      {rows.length ? (
+        <DividendBars rows={rows} />
+      ) : (
+        <p className="muted">No dividends recorded for {period}.</p>
+      )}
+      <p className="muted">
+        Reinvested dividends and fund distributions from statement lots,
+        grouped by the year each payment landed.
+      </p>
+    </div>
+  )
+}
+
 export default function Portfolio({ data: d, loading }) {
   const positions = [...d.positions].sort((a, b) => b.value - a.value)
   return (
@@ -118,6 +170,8 @@ export default function Portfolio({ data: d, loading }) {
         <h2>Gain / loss by period</h2>
         <MarginBars history={d.history} />
       </div>
+
+      <DividendsCard />
 
       <h2 className="section-title">Holdings</h2>
       {loading && <p className="muted">Fetching live data from the local database…</p>}
