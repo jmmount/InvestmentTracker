@@ -86,6 +86,7 @@ except ImportError:  # non-Unix: lock-held detection just reports False
     fcntl = None
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -701,7 +702,143 @@ def handle_upload_confirm(body):
 # ---------------------------------------------------------------------------
 
 CONSULT_MODEL = "gemini-3.8-flash"
+# Document analysis runs on the pro model: flash restated document
+# figures wrongly in testing ($4.2B revenue came back as $1.2B, even
+# with a thinking budget and copy-exactly instructions); pro copied
+# every figure correctly. Plain consultation stays on flash.
+CONSULT_DOC_MODEL = "gemini-3.1-pro-preview"
 CONSULT_MAX_TURNS = 10
+
+# Documents attached to a consultation live only in this process's
+# memory (never written to disk beyond the temp parse): doc_id ->
+# {filename, brief, chars}. The brief is the document text itself when
+# short, or a model-condensed analyst brief when long.
+CONSULT_DOCS = {}
+CONSULT_DOC_CONDENSE_OVER = 24000   # chars; longer docs get condensed
+CONSULT_DOC_MAX_CHARS = 400000      # hard cap on extracted text
+CONSULT_TEXT_EXTS = (".txt", ".md", ".csv", ".tsv", ".json")
+
+
+def _consult_watchlist(db):
+    """Watchlist rows for the consultation context: the same card data
+    the Watchlist view shows, minus price history (token bloat)."""
+    ensure_watchlist_tables(db)
+    out = []
+    for ticker, cik in db.execute(
+            "SELECT ticker, cik FROM watchlist"
+            " ORDER BY sort_order IS NULL, sort_order, ticker"):
+        item = _watchlist_item(db, ticker, cik)
+        item.pop("price_history", None)
+        price, graham = item.get("price"), item.get("graham")
+        item["below_graham"] = bool(
+            price is not None and graham is not None and price < graham)
+        out.append(item)
+    return out
+
+
+def _gemini_text(key, system, user_text, thinking_budget=8192):
+    """One-shot Gemini call for document condensing. Thinking is ON
+    here (unlike plain consultation): figure accuracy is the point,
+    and a no-thinking run restated $4.2B revenue as $1.2B. Returns the
+    reply text, or None on any failure."""
+    req = urllib.request.Request(
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        + CONSULT_DOC_MODEL + ":generateContent?key=" + key,
+        data=json.dumps({
+            "system_instruction": {"parts": [{"text": system}]},
+            "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+            "generationConfig": {"thinkingConfig": {
+                "thinkingBudget": thinking_budget}},
+        }).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            data = json.loads(resp.read())
+    except Exception:
+        return None
+    parts = ((data.get("candidates") or [{}])[0].get("content") or {}
+             ).get("parts") or []
+    text = "".join(x.get("text") or "" for x in parts)
+    return text or None
+
+
+def _extract_doc_text(filename, data):
+    """Text from an uploaded consultation document. PDFs go through
+    pdftotext on a temp file that is deleted immediately; plain-text
+    formats decode directly. Returns (text, error_message)."""
+    name = (filename or "").lower()
+    if name.endswith(".pdf"):
+        import tempfile
+        fd, path = tempfile.mkstemp(suffix=".pdf")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            out = subprocess.run(
+                ["pdftotext", "-layout", path, "-"],
+                capture_output=True, timeout=120)
+            if out.returncode != 0:
+                return None, "Could not extract text from that PDF."
+            return out.stdout.decode("utf-8", "replace"), None
+        except Exception as e:
+            return None, f"Could not read that PDF: {e}"[:200]
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    if name.endswith(CONSULT_TEXT_EXTS):
+        return data.decode("utf-8", "replace"), None
+    if name.endswith((".xls", ".xlsx")):
+        return None, ("Spreadsheet uploads are not supported yet — "
+                      "export the sheet to CSV or PDF and attach that.")
+    return None, "Attach a PDF, TXT, MD, CSV, TSV, or JSON document."
+
+
+def handle_consult_document(body, content_type):
+    """POST /api/consult-document (multipart) -> {ok, doc_id, ...}.
+    The document is parsed in memory, condensed to an analyst brief
+    when long, and kept in CONSULT_DOCS for the consultation."""
+    key = os.environ.get("GEMINI_API_KEY")
+    if not key:
+        return {"ok": False, "error": "not_configured",
+                "message": "Consultation is not configured yet: add a "
+                           "GEMINI_API_KEY to the backend .env, then restart."}
+    try:
+        filename, data = _parse_multipart(body, content_type)
+    except ValueError as e:
+        return {"ok": False, "error": "bad_upload", "message": str(e)}
+    text, err = _extract_doc_text(filename, data)
+    if err:
+        return {"ok": False, "error": "bad_document", "message": err}
+    text = (text or "").strip()
+    if not text:
+        return {"ok": False, "error": "bad_document",
+                "message": "No readable text in that document."}
+    text = text[:CONSULT_DOC_MAX_CHARS]
+    condensed = False
+    brief = text
+    if len(text) > CONSULT_DOC_CONDENSE_OVER:
+        brief = _gemini_text(
+            key,
+            "You condense financial documents into a tight analyst "
+            "brief for a later consultation. Keep every key figure, "
+            "name, project, segment, and date. Structure: what the "
+            "company/document is about; key numbers (revenue, growth, "
+            "margins, cash flow, debt, capex, backlog/RPO if present); "
+            "main projects and initiatives named; risks the document "
+            "itself cites; anything notable it does not name or "
+            "quantify. Target about a quarter of the original length. "
+            "Plain text, no tables.",
+            text)
+        if not brief:
+            return {"ok": False, "error": "gemini_error",
+                    "message": "Could not condense that document. Try again."}
+        condensed = True
+    doc_id = uuid.uuid4().hex
+    CONSULT_DOCS[doc_id] = {"filename": filename, "brief": brief,
+                            "chars": len(text)}
+    return {"ok": True, "doc_id": doc_id, "filename": filename,
+            "chars": len(text), "condensed": condensed}
 
 
 def handle_consult(body):
@@ -724,6 +861,7 @@ def handle_consult(body):
     db = sqlite3.connect(DB_PATH)
     try:
         p = build_payload(db)
+        watchlist = _consult_watchlist(db)
     finally:
         db.close()
     context = {
@@ -737,6 +875,7 @@ def handle_consult(body):
         "total_dividend_reinvested": p["total_dividend_reinvested"],
         "sectors": p["sectors"],
         "buy_candidates": p["buy_candidates"],
+        "watchlist": watchlist,
         "positions": [{
             "ticker": x["ticker"], "name": x["name"],
             "sector": x["sector"], "shares": x["shares"],
@@ -757,15 +896,40 @@ def handle_consult(body):
         "not in the data, say so plainly instead of inventing it. The "
         "Graham number is sqrt(22.5 x trailing EPS x book value); "
         "holdings priced below it are flagged as buy candidates by the "
-        "app. Explain concepts, compare holdings, and talk through "
-        "scenarios he raises. You are not a licensed financial advisor: "
+        "app. The JSON also holds his watchlist: companies he tracks "
+        "but does not own, with SEC EDGAR metrics (current ratio, "
+        "debt-to-equity, free cash flow, revenue growth and CAGR, "
+        "return on equity, R&D share, net margin), price, and Graham "
+        "number. Explain concepts, compare holdings and watchlist "
+        "names, and talk through scenarios he raises. You are not a "
+        "licensed financial advisor: "
         "treat this as educational discussion, not personalized advice, "
         "and do not promise returns. Keep answers focused and readable "
         "in a chat pane: short paragraphs or brief lists, no tables. "
         "Portfolio JSON: " + json.dumps(context))
+    doc = CONSULT_DOCS.get(body.get("doc_id") or "")
+    if doc:
+        system += (
+            "\n\nHe has attached a document for analysis: "
+            + doc["filename"] + ". Analyze it as a financial analyst. "
+            "Cover what the company is doing and its main projects, "
+            "the key numbers and what they imply, the risks the "
+            "document itself cites, and anything important it does "
+            "not name or quantify. Copy every figure digit-for-digit "
+            "from the document brief below - before stating any "
+            "number, check it against the brief text; never restate a "
+            "figure from memory or round it into a different one. If "
+            "the brief does not cover something he asks, say so "
+            "plainly. Connect the analysis "
+            "to his portfolio and watchlist where relevant: overlap "
+            "with holdings or watchlist names, valuation against the "
+            "Graham number and the EDGAR metrics, and what would have "
+            "to be true for the name to earn a place in either. "
+            "Document brief: " + doc["brief"])
     req = urllib.request.Request(
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        + CONSULT_MODEL + ":generateContent?key=" + key,
+        + (CONSULT_DOC_MODEL if doc else CONSULT_MODEL)
+        + ":generateContent?key=" + key,
         data=json.dumps({
             "system_instruction": {"parts": [{"text": system}]},
             "contents": [{"role": m["role"],
@@ -773,7 +937,11 @@ def handle_consult(body):
             # Thinking is OFF (thinkingBudget: 0): a consultation answer
             # should not burn thinking tokens — or the wait that comes
             # with them — before it starts. Jason's rule, 2026-11-14.
-            "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}},
+            # Exception: document analysis gets a thinking budget,
+            # because figure accuracy is the whole point there (a
+            # no-thinking test run restated $4.2B revenue as $1.2B).
+            "generationConfig": {"thinkingConfig": {
+                "thinkingBudget": 8192 if doc else 0}},
         }).encode(),
         headers={"Content-Type": "application/json"}, method="POST")
     try:
@@ -1437,6 +1605,17 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception:
                 return self._json(200, {"ok": False, "error": "bad_json"})
             return self._json(200, handle_upload_confirm(body))
+        if parsed.path == "/api/consult-document":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self._json(200, {"ok": False, "error": "bad_upload"})
+            if length > MAX_UPLOAD_BYTES + 4096:
+                return self._json(200, {"ok": False, "error": "too_large",
+                                        "message": "That file is over 10 MB."})
+            return self._json(200, handle_consult_document(
+                self.rfile.read(length),
+                self.headers.get("Content-Type")))
         if parsed.path == "/api/consult":
             try:
                 length = int(self.headers.get("Content-Length") or 0)
