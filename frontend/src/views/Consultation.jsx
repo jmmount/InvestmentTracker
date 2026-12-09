@@ -7,6 +7,7 @@ import { API_BASE } from '../config.js'
 // model server-side, grounding the conversation in the live portfolio
 // payload. The key never reaches this code.
 const CONSULT_URL = `${API_BASE}/api/consult`
+const DOC_URL = `${API_BASE}/api/consult-document`
 const SUGGESTIONS = [
   'How concentrated is my portfolio by sector?',
   'Which holdings are below their Graham number, and what does that mean?',
@@ -19,11 +20,36 @@ export default function Consultation() {
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
+  const [doc, setDoc] = useState(null) // { doc_id, filename, chars, condensed }
+  const [attaching, setAttaching] = useState(false)
   const logRef = useRef(null)
+  const fileRef = useRef(null)
 
   useEffect(() => {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight
   }, [messages, busy])
+
+  async function attach(file) {
+    if (!file || attaching) return
+    setAttaching(true)
+    setNotice('')
+    try {
+      const form = new FormData()
+      form.append('document', file)
+      const res = await fetch(DOC_URL, { method: 'POST', body: form })
+      const data = await res.json()
+      if (data.ok) {
+        setDoc(data)
+      } else {
+        setNotice(data.message || 'Could not attach that document.')
+      }
+    } catch (err) {
+      setNotice('Could not reach the backend to attach the document.')
+    } finally {
+      setAttaching(false)
+      if (fileRef.current) fileRef.current.value = ''
+    }
+  }
 
   async function send(text) {
     const trimmed = (text || '').trim()
@@ -39,7 +65,7 @@ export default function Consultation() {
       const res = await fetch(CONSULT_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action: 'consult', messages: history }),
+        body: JSON.stringify({ action: 'consult', messages: history, doc_id: doc ? doc.doc_id : undefined }),
       })
       const data = await res.json()
       if (data.ok) {
@@ -63,8 +89,10 @@ export default function Consultation() {
     <section className="card">
       <h2>Consultation</h2>
       <p className="hint">
-        Discuss the portfolio with the model — it sees the same live numbers
-        as the Portfolio view. Educational discussion, not financial advice.
+        Discuss the portfolio and watchlist with the model — it sees the same
+        live numbers as the Portfolio and Watchlist views. Attach a document
+        (10-K, earnings release, article) and it will analyze it as a
+        financial analyst. Educational discussion, not financial advice.
       </p>
       <div className="chat-log" ref={logRef}>
         {messages.length === 0 && (
@@ -86,9 +114,21 @@ export default function Consultation() {
               {s}
             </button>
           ))}
+          {doc && (
+            <button type="button" className="chip" onClick={() => send('Analyze the attached document as a financial analyst: what the company is doing, the key numbers, the risks it cites, and how it connects to my portfolio and watchlist.')}>
+              Analyze this document
+            </button>
+          )}
         </div>
       )}
       {notice && <p className="notice">{notice}</p>}
+      {doc && (
+        <p className="hint">
+          Attached: {doc.filename} ({doc.chars.toLocaleString()} characters
+          {doc.condensed ? ', condensed to an analyst brief' : ''}){' '}
+          <button type="button" className="chip" onClick={() => setDoc(null)}>Remove</button>
+        </p>
+      )}
       <form
         className="chat-form"
         onSubmit={(e) => { e.preventDefault(); send(input) }}
@@ -103,6 +143,16 @@ export default function Consultation() {
         <button type="submit" className="submit" disabled={busy || !input.trim()}>
           Send
         </button>
+        <button type="button" className="chip" disabled={attaching || busy} onClick={() => fileRef.current && fileRef.current.click()}>
+          {attaching ? 'Attaching…' : 'Attach document'}
+        </button>
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".pdf,.txt,.md,.csv,.tsv,.json"
+          style={{ display: 'none' }}
+          onChange={(e) => attach(e.target.files && e.target.files[0])}
+        />
       </form>
     </section>
   )
