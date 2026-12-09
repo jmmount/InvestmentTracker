@@ -75,6 +75,7 @@ import math
 import os
 import re
 import shutil
+import hashlib
 import sqlite3
 import subprocess
 import sys
@@ -720,11 +721,10 @@ CONSULT_MODEL = "gemini-3.8-flash"
 CONSULT_DOC_MODEL = "gemini-3.1-pro-preview"
 CONSULT_MAX_TURNS = 10
 
-# Documents attached to a consultation live only in this process's
-# memory (never written to disk beyond the temp parse): doc_id ->
-# {filename, brief, chars}. The brief is the document text itself when
-# short, or a model-condensed analyst brief when long.
-CONSULT_DOCS = {}
+# Attached documents persist in the consult_documents table (brief +
+# file hash, so re-uploads reuse the brief instead of re-condensing).
+# The brief is the document text itself when short, or a
+# model-condensed analyst brief when long.
 # Uploaded documents are also saved here and synced to the
 # "Investment Documents" Drive folder by Muse: consultation documents
 # (original file + analyst-brief sidecar) and Fidelity statement PDFs
@@ -813,7 +813,9 @@ def _extract_doc_text(filename, data):
 def handle_consult_document(body, content_type):
     """POST /api/consult-document (multipart) -> {ok, doc_id, ...}.
     The document is parsed in memory, condensed to an analyst brief
-    when long, and kept in CONSULT_DOCS for the consultation."""
+    when long, and stored in consult_documents for the consultation.
+    Re-uploading the same file (matched by SHA-256) reuses the stored
+    brief instead of condensing again."""
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         return {"ok": False, "error": "not_configured",
@@ -823,6 +825,21 @@ def handle_consult_document(body, content_type):
         filename, data = _parse_multipart(body, content_type)
     except ValueError as e:
         return {"ok": False, "error": "bad_upload", "message": str(e)}
+    file_hash = hashlib.sha256(data).hexdigest()
+    if DB_PATH.exists():
+        db = sqlite3.connect(DB_PATH)
+        try:
+            ensure_consult_tables(db)
+            row = db.execute(
+                "SELECT id, filename, chars, saved_as"
+                " FROM consult_documents WHERE file_hash=?",
+                (file_hash,)).fetchone()
+        finally:
+            db.close()
+        if row:
+            return {"ok": True, "doc_id": row[0], "filename": row[1],
+                    "chars": row[2], "condensed": True,
+                    "saved_as": row[3], "reused": True}
     text, err = _extract_doc_text(filename, data)
     if err:
         return {"ok": False, "error": "bad_document", "message": err}
@@ -850,9 +867,6 @@ def handle_consult_document(body, content_type):
             return {"ok": False, "error": "gemini_error",
                     "message": "Could not condense that document. Try again."}
         condensed = True
-    doc_id = uuid.uuid4().hex
-    CONSULT_DOCS[doc_id] = {"filename": filename, "brief": brief,
-                            "chars": len(text)}
     saved_as = None
     try:
         CONSULT_DOCS_DIR.mkdir(exist_ok=True)
@@ -873,9 +887,273 @@ def handle_consult_document(body, content_type):
             + brief, encoding="utf-8")
     except Exception:
         saved_as = None  # analysis still works; saving is best-effort
+    doc_id = None
+    if DB_PATH.exists():
+        db = sqlite3.connect(DB_PATH)
+        try:
+            ensure_consult_tables(db)
+            cur = db.execute(
+                "INSERT INTO consult_documents"
+                " (filename, file_hash, brief, chars, saved_as, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (filename, file_hash, brief, len(text), saved_as,
+                 datetime.now().isoformat(timespec="seconds")))
+            db.commit()
+            doc_id = cur.lastrowid
+        finally:
+            db.close()
     return {"ok": True, "doc_id": doc_id, "filename": filename,
             "chars": len(text), "condensed": condensed,
-            "saved_as": saved_as}
+            "saved_as": saved_as, "reused": False}
+
+
+def ensure_consult_tables(db):
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS consult_documents ("
+        " id INTEGER PRIMARY KEY, filename TEXT NOT NULL,"
+        " file_hash TEXT NOT NULL UNIQUE, brief TEXT NOT NULL,"
+        " chars INTEGER NOT NULL, saved_as TEXT,"
+        " created_at TEXT NOT NULL)")
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS consultations ("
+        " id INTEGER PRIMARY KEY, title TEXT NOT NULL,"
+        " doc_id INTEGER, created_at TEXT NOT NULL,"
+        " updated_at TEXT NOT NULL)")
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS consultation_companies ("
+        " consultation_id INTEGER NOT NULL, ticker TEXT NOT NULL,"
+        " name TEXT NOT NULL,"
+        " PRIMARY KEY (consultation_id, ticker))")
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS consult_messages ("
+        " id INTEGER PRIMARY KEY, consultation_id INTEGER NOT NULL,"
+        " role TEXT NOT NULL, text TEXT NOT NULL,"
+        " created_at TEXT NOT NULL)")
+    db.commit()
+
+
+def _consult_doc(db, doc_id):
+    """One consult_documents row as a dict, or None."""
+    if not doc_id:
+        return None
+    try:
+        doc_id = int(doc_id)
+    except (TypeError, ValueError):
+        return None
+    ensure_consult_tables(db)
+    row = db.execute(
+        "SELECT id, filename, brief, chars, saved_as"
+        " FROM consult_documents WHERE id=?", (doc_id,)).fetchone()
+    if not row:
+        return None
+    return {"id": row[0], "filename": row[1], "brief": row[2],
+            "chars": row[3], "saved_as": row[4]}
+
+
+def _match_companies(db, texts):
+    """Companies discussed in the given texts, matched against the
+    tickers registry and watchlist names. Tickers match as standalone
+    uppercase tokens (3+ chars, so "ON" the word never tags ON
+    Semiconductor); names match on their first word (4+ chars) or the
+    full name. Returns [{ticker, name}] sorted by ticker."""
+    known = {}
+    for t, n in db.execute("SELECT ticker, name FROM tickers"):
+        if t and n:
+            known[t.upper()] = n
+    try:
+        for t, n in db.execute(
+                "SELECT ticker, name FROM watchlist_metrics"):
+            if t and n:
+                known.setdefault(t.upper(), n)
+    except sqlite3.Error:
+        pass
+    blob = "\n".join(texts)
+    low = blob.lower()
+    found = {}
+    for ticker, name in known.items():
+        hit = False
+        if len(ticker) >= 3 and re.search(
+                r"(?<![A-Za-z0-9])" + re.escape(ticker) + r"(?![A-Za-z0-9])",
+                blob):
+            hit = True
+        if not hit:
+            first = re.split(r"[^A-Za-z0-9]+", name)[0]
+            if len(first) >= 4 and re.search(
+                    r"(?<![a-z0-9])" + re.escape(first.lower())
+                    + r"(?![a-z0-9])", low):
+                hit = True
+            elif name.lower() in low:
+                hit = True
+        if hit:
+            found[ticker] = name
+    return [{"ticker": t, "name": found[t]} for t in sorted(found)]
+
+
+def _consult_companies(db, consultation_id):
+    return [{"ticker": r[0], "name": r[1]} for r in db.execute(
+        "SELECT ticker, name FROM consultation_companies"
+        " WHERE consultation_id=? ORDER BY ticker",
+        (consultation_id,))]
+
+
+def _consult_title(key, doc, first_user_text):
+    """A short consultation title. With a document, the pro model
+    names it from the brief ("Oracle 10K"); without one, the first
+    user message's opening words. Falls back to the cleaned filename
+    or a generic title."""
+    if doc:
+        title = _gemini_text(
+            key,
+            "Name a consultation about a financial document with a "
+            "title of 2-4 words: the company or subject plus the "
+            "document kind, like \"Oracle 10K\" or \"Visa earnings\". "
+            "Reply with the title only, no quotes, no period.",
+            "Filename: " + doc["filename"] + "\n\nBrief:\n"
+            + doc["brief"][:2000],
+            thinking_budget=512)
+        if title:
+            title = title.strip().strip('"').split("\n")[0][:60]
+            if title:
+                return title
+        base = re.sub(r"\.[A-Za-z0-9]+$", "", doc["filename"])
+        base = re.sub(r"[_-]+", " ", base).strip()
+        return (base + " analysis")[:60] if base else "Document analysis"
+    words = (first_user_text or "").split()
+    return " ".join(words[:6])[:60] or "Consultation"
+
+
+def handle_consultations_list(query=""):
+    """Saved consultations, newest first. With a query, only those
+    whose title, messages, or attached document (filename or brief)
+    match LIKE %query% — searching "oracle" or "ORCL" finds every
+    Oracle discussion. Each hit carries a snippet of the first
+    matching message."""
+    if not DB_PATH.exists():
+        return _no_db()
+    q = (query or "").strip()
+    db = sqlite3.connect(DB_PATH)
+    try:
+        ensure_consult_tables(db)
+        rows = db.execute(
+            "SELECT c.id, c.title, c.doc_id, c.updated_at,"
+            " d.filename, (SELECT COUNT(*) FROM consult_messages m"
+            "  WHERE m.consultation_id = c.id)"
+            " FROM consultations c"
+            " LEFT JOIN consult_documents d ON d.id = c.doc_id"
+            " ORDER BY c.updated_at DESC").fetchall()
+        snippets = {}
+        if q:
+            like = "%" + q.replace("\\", "\\\\").replace("%", "\\%")\
+                .replace("_", "\\_") + "%"
+            hits = db.execute(
+                "SELECT c.id, m.text FROM consultations c"
+                " LEFT JOIN consult_documents d ON d.id = c.doc_id"
+                " LEFT JOIN consult_messages m"
+                "   ON m.consultation_id = c.id"
+                "   AND m.text LIKE ? ESCAPE '\\'"
+                " WHERE c.title LIKE ? ESCAPE '\\'"
+                "    OR d.filename LIKE ? ESCAPE '\\'"
+                "    OR d.brief LIKE ? ESCAPE '\\'"
+                "    OR m.id IS NOT NULL"
+                "    OR EXISTS (SELECT 1 FROM consultation_companies cc"
+                "      WHERE cc.consultation_id = c.id"
+                "      AND (cc.ticker LIKE ? ESCAPE '\\'"
+                "           OR cc.name LIKE ? ESCAPE '\\'))"
+                " ORDER BY c.updated_at DESC, m.id",
+                (like, like, like, like, like, like)).fetchall()
+            keep = set()
+            for cid, mtext in hits:
+                keep.add(cid)
+                if mtext and cid not in snippets:
+                    at = mtext.lower().find(q.lower())
+                    start = max(0, at - 60)
+                    snippets[cid] = ("…" if start else "") + \
+                        mtext[start:start + 160].replace("\n", " ") + "…"
+            rows = [r for r in rows if r[0] in keep]
+    finally:
+        db.close()
+    companies = {}
+    if rows:
+        db = sqlite3.connect(DB_PATH)
+        try:
+            for cid, ticker, name in db.execute(
+                    "SELECT consultation_id, ticker, name"
+                    " FROM consultation_companies ORDER BY ticker"):
+                companies.setdefault(cid, []).append(
+                    {"ticker": ticker, "name": name})
+        finally:
+            db.close()
+    return {"ok": True, "consultations": [
+        {"id": r[0], "title": r[1], "doc_id": r[2], "updated_at": r[3],
+         "doc_filename": r[4], "message_count": r[5],
+         "snippet": snippets.get(r[0]),
+         "companies": companies.get(r[0], [])} for r in rows]}
+
+
+def handle_consultation_get(consultation_id):
+    if not DB_PATH.exists():
+        return _no_db()
+    db = sqlite3.connect(DB_PATH)
+    try:
+        ensure_consult_tables(db)
+        row = db.execute(
+            "SELECT id, title, doc_id FROM consultations WHERE id=?",
+            (consultation_id,)).fetchone()
+        if not row:
+            return {"ok": False, "error": "not_found"}
+        msgs = db.execute(
+            "SELECT role, text FROM consult_messages"
+            " WHERE consultation_id=? ORDER BY id",
+            (consultation_id,)).fetchall()
+        doc = _consult_doc(db, row[2])
+        companies = _consult_companies(db, consultation_id)
+    finally:
+        db.close()
+    return {"ok": True, "id": row[0], "title": row[1],
+            "companies": companies,
+            "doc": ({"doc_id": doc["id"], "filename": doc["filename"],
+                     "chars": doc["chars"], "saved_as": doc["saved_as"]}
+                    if doc else None),
+            "messages": [{"role": r[0], "text": r[1]} for r in msgs]}
+
+
+def handle_consultation_title(consultation_id, body):
+    title = (body.get("title") or "").strip()[:80]
+    if not title:
+        return {"ok": False, "error": "empty_title"}
+    if not DB_PATH.exists():
+        return _no_db()
+    db = sqlite3.connect(DB_PATH)
+    try:
+        ensure_consult_tables(db)
+        cur = db.execute("UPDATE consultations SET title=? WHERE id=?",
+                         (title, consultation_id))
+        db.commit()
+        if not cur.rowcount:
+            return {"ok": False, "error": "not_found"}
+    finally:
+        db.close()
+    return {"ok": True, "id": consultation_id, "title": title}
+
+
+def handle_consultation_delete(consultation_id):
+    if not DB_PATH.exists():
+        return _no_db()
+    db = sqlite3.connect(DB_PATH)
+    try:
+        ensure_consult_tables(db)
+        db.execute("DELETE FROM consult_messages WHERE consultation_id=?",
+                   (consultation_id,))
+        db.execute("DELETE FROM consultation_companies"
+                   " WHERE consultation_id=?", (consultation_id,))
+        cur = db.execute("DELETE FROM consultations WHERE id=?",
+                         (consultation_id,))
+        db.commit()
+        if not cur.rowcount:
+            return {"ok": False, "error": "not_found"}
+    finally:
+        db.close()
+    return {"ok": True, "id": consultation_id}
 
 
 def handle_consult(body):
@@ -944,7 +1222,11 @@ def handle_consult(body):
         "and do not promise returns. Keep answers focused and readable "
         "in a chat pane: short paragraphs or brief lists, no tables. "
         "Portfolio JSON: " + json.dumps(context))
-    doc = CONSULT_DOCS.get(body.get("doc_id") or "")
+    db = sqlite3.connect(DB_PATH)
+    try:
+        doc = _consult_doc(db, body.get("doc_id"))
+    finally:
+        db.close()
     if doc:
         system += (
             "\n\nHe has attached a document for analysis: "
@@ -1005,7 +1287,62 @@ def handle_consult(body):
     text = "".join(x.get("text") or "" for x in parts)
     if not text:
         return {"ok": False, "error": "empty_reply"}
-    return {"ok": True, "reply": text}
+    consultation_id = body.get("consultation_id")
+    title = None
+    companies = []
+    if text and DB_PATH.exists():
+        now = datetime.now().isoformat(timespec="seconds")
+        db = sqlite3.connect(DB_PATH)
+        try:
+            ensure_consult_tables(db)
+            if consultation_id:
+                row = db.execute(
+                    "SELECT title FROM consultations WHERE id=?",
+                    (consultation_id,)).fetchone()
+                title = row[0] if row else None
+                if not row:
+                    consultation_id = None
+            if not consultation_id:
+                last_user = [m["text"] for m in msgs
+                             if m["role"] == "user"][-1]
+                title = _consult_title(key, doc, last_user)
+                cur = db.execute(
+                    "INSERT INTO consultations"
+                    " (title, doc_id, created_at, updated_at)"
+                    " VALUES (?, ?, ?, ?)",
+                    (title, doc["id"] if doc else None, now, now))
+                consultation_id = cur.lastrowid
+            last_user = [m["text"] for m in msgs
+                         if m["role"] == "user"][-1]
+            db.execute(
+                "INSERT INTO consult_messages"
+                " (consultation_id, role, text, created_at)"
+                " VALUES (?, 'user', ?, ?)",
+                (consultation_id, last_user, now))
+            db.execute(
+                "INSERT INTO consult_messages"
+                " (consultation_id, role, text, created_at)"
+                " VALUES (?, 'model', ?, ?)",
+                (consultation_id, text, now))
+            db.execute(
+                "UPDATE consultations SET updated_at=?,"
+                " doc_id=COALESCE(?, doc_id) WHERE id=?",
+                (now, doc["id"] if doc else None, consultation_id))
+            scan = [last_user, text]
+            if doc:
+                scan.append(doc["brief"][:4000])
+            for comp in _match_companies(db, scan):
+                db.execute(
+                    "INSERT OR IGNORE INTO consultation_companies"
+                    " (consultation_id, ticker, name) VALUES (?, ?, ?)",
+                    (consultation_id, comp["ticker"], comp["name"]))
+            companies = _consult_companies(db, consultation_id)
+            db.commit()
+        finally:
+            db.close()
+    return {"ok": True, "reply": text, "test_mode": False,
+            "consultation_id": consultation_id, "title": title,
+            "companies": companies}
 
 
 # ---------------------------------------------------------------------------
@@ -1653,6 +1990,26 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(200, handle_consult_document(
                 self.rfile.read(length),
                 self.headers.get("Content-Type")))
+        if parsed.path.startswith("/api/consultations/"):
+            tail = parsed.path[len("/api/consultations/"):]
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                return self._json(200, {"ok": False, "error": "bad_json"})
+            if tail.endswith("/title"):
+                try:
+                    cid = int(tail[:-len("/title")])
+                except ValueError:
+                    return self._json(200, {"ok": False, "error": "not_found"})
+                return self._json(200, handle_consultation_title(cid, body))
+            if tail.endswith("/delete"):
+                try:
+                    cid = int(tail[:-len("/delete")])
+                except ValueError:
+                    return self._json(200, {"ok": False, "error": "not_found"})
+                return self._json(200, handle_consultation_delete(cid))
+            return self._json(200, {"ok": False, "error": "unknown_action"})
         if parsed.path == "/api/consult":
             try:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -1699,6 +2056,16 @@ class Handler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/api/watchlist":
             return self._json(200, handle_watchlist_list())
+        if parsed.path == "/api/consultations":
+            from urllib.parse import parse_qs
+            q = (parse_qs(parsed.query).get("q") or [""])[0]
+            return self._json(200, handle_consultations_list(q))
+        if parsed.path.startswith("/api/consultations/"):
+            try:
+                cid = int(parsed.path.rsplit("/", 1)[1])
+            except ValueError:
+                return self._json(404, {"ok": False, "error": "not_found"})
+            return self._json(200, handle_consultation_get(cid))
         if parsed.path == "/api/refresh-status":
             return self._json(200, handle_refresh_status())
         if parsed.path == "/api/dividends":

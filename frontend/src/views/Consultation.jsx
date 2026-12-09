@@ -8,6 +8,7 @@ import { API_BASE } from '../config.js'
 // payload. The key never reaches this code.
 const CONSULT_URL = `${API_BASE}/api/consult`
 const DOC_URL = `${API_BASE}/api/consult-document`
+const LIST_URL = `${API_BASE}/api/consultations`
 const SUGGESTIONS = [
   'How concentrated is my portfolio by sector?',
   'Which holdings are below their Graham number, and what does that mean?',
@@ -22,12 +23,81 @@ export default function Consultation() {
   const [notice, setNotice] = useState('')
   const [doc, setDoc] = useState(null) // { doc_id, filename, chars, condensed }
   const [attaching, setAttaching] = useState(false)
+  const [saved, setSaved] = useState([]) // past consultations from the backend
+  const [search, setSearch] = useState('')
+  const [consultationId, setConsultationId] = useState(null)
+  const [title, setTitle] = useState('')
+  const [companies, setCompanies] = useState([])
   const logRef = useRef(null)
   const fileRef = useRef(null)
 
   useEffect(() => {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight
   }, [messages, busy])
+
+  async function loadSaved(q) {
+    try {
+      const url = q ? `${LIST_URL}?q=${encodeURIComponent(q)}` : LIST_URL
+      const res = await fetch(url)
+      const data = await res.json()
+      if (data.ok) setSaved(data.consultations)
+    } catch (err) { /* list is best-effort; chat still works */ }
+  }
+
+  useEffect(() => { loadSaved() }, [])
+
+  async function resume(id) {
+    if (busy) return
+    setNotice('')
+    try {
+      const res = await fetch(`${LIST_URL}/${id}`)
+      const data = await res.json()
+      if (!data.ok) { setNotice('Could not reopen that consultation.'); return }
+      setMessages(data.messages)
+      setConsultationId(data.id)
+      setTitle(data.title)
+      setCompanies(data.companies || [])
+      setDoc(data.doc ? { ...data.doc, condensed: true } : null)
+    } catch (err) {
+      setNotice('Could not reach the backend to reopen that consultation.')
+    }
+  }
+
+  function newConsultation() {
+    setMessages([])
+    setConsultationId(null)
+    setTitle('')
+    setCompanies([])
+    setDoc(null)
+    setNotice('')
+  }
+
+  async function rename() {
+    const next = window.prompt('Consultation title', title)
+    if (next == null || !next.trim() || !consultationId) return
+    try {
+      const res = await fetch(`${LIST_URL}/${consultationId}/title`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ title: next.trim() }),
+      })
+      const data = await res.json()
+      if (data.ok) { setTitle(data.title); loadSaved() }
+    } catch (err) { setNotice('Could not rename that consultation.') }
+  }
+
+  async function remove(id) {
+    if (!window.confirm('Delete this saved consultation?')) return
+    try {
+      await fetch(`${LIST_URL}/${id}/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: '{}',
+      })
+      if (id === consultationId) newConsultation()
+      loadSaved()
+    } catch (err) { setNotice('Could not delete that consultation.') }
+  }
 
   async function attach(file) {
     if (!file || attaching) return
@@ -65,11 +135,17 @@ export default function Consultation() {
       const res = await fetch(CONSULT_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action: 'consult', messages: history, doc_id: doc ? doc.doc_id : undefined }),
+        body: JSON.stringify({ action: 'consult', messages: history, doc_id: doc ? doc.doc_id : undefined, consultation_id: consultationId || undefined }),
       })
       const data = await res.json()
       if (data.ok) {
         setMessages([...history, { role: 'model', text: data.reply }])
+        if (data.consultation_id) {
+          setConsultationId(data.consultation_id)
+          if (data.title) setTitle(data.title)
+          if (data.companies) setCompanies(data.companies)
+          loadSaved()
+        }
       } else if (data.error === 'not_configured') {
         setNotice(data.message || 'Consultation is not configured yet.')
         setMessages(messages)
@@ -96,6 +172,47 @@ export default function Consultation() {
         Investment Documents folder in Google Drive. Educational
         discussion, not financial advice.
       </p>
+      <div className="field">
+        <input
+          type="search"
+          value={search}
+          placeholder="Search past consultations — try oracle or ORCL"
+          onChange={(e) => { setSearch(e.target.value); loadSaved(e.target.value.trim()) }}
+        />
+      </div>
+      {saved.length > 0 && (
+        <div>
+          {saved.map((c) => (
+            <p key={c.id} className="hint">
+              <button type="button" className="chip" disabled={busy} onClick={() => resume(c.id)}>
+                {c.title}
+              </button>{' '}
+              <button type="button" className="chip" aria-label={`Delete ${c.title}`} onClick={() => remove(c.id)}>×</button>
+              {c.companies && c.companies.length > 0 && (
+                <><br />{c.companies.map((co) => (
+                  <span key={co.ticker} className="chip">{co.ticker}</span>
+                ))}</>
+              )}
+              {c.snippet && <><br />{c.snippet}</>}
+            </p>
+          ))}
+        </div>
+      )}
+      {search.trim() && saved.length === 0 && (
+        <p className="hint">No saved consultations match “{search.trim()}”.</p>
+      )}
+      {consultationId && (
+        <p className="hint">
+          <strong>{title}</strong>{' '}
+          <button type="button" className="chip" onClick={rename}>Rename</button>{' '}
+          <button type="button" className="chip" onClick={newConsultation}>New consultation</button>
+          {companies.length > 0 && (
+            <><br />Companies: {companies.map((co) => (
+              <span key={co.ticker} className="chip">{co.ticker} · {co.name}</span>
+            ))}</>
+          )}
+        </p>
+      )}
       <div className="chat-log" ref={logRef}>
         {messages.length === 0 && (
           <p className="hint">Ask a question, or start with one of these:</p>
