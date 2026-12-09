@@ -714,6 +714,11 @@ CONSULT_MAX_TURNS = 10
 # {filename, brief, chars}. The brief is the document text itself when
 # short, or a model-condensed analyst brief when long.
 CONSULT_DOCS = {}
+# Uploaded consultation documents are also saved here (original file +
+# analyst-brief sidecar) and synced to the "Investment Documents"
+# Drive folder by Muse. Fidelity statement PDFs are a different path
+# and remain never-persisted.
+CONSULT_DOCS_DIR = HERE / "documents"
 CONSULT_DOC_CONDENSE_OVER = 24000   # chars; longer docs get condensed
 CONSULT_DOC_MAX_CHARS = 400000      # hard cap on extracted text
 CONSULT_TEXT_EXTS = (".txt", ".md", ".csv", ".tsv", ".json")
@@ -837,8 +842,29 @@ def handle_consult_document(body, content_type):
     doc_id = uuid.uuid4().hex
     CONSULT_DOCS[doc_id] = {"filename": filename, "brief": brief,
                             "chars": len(text)}
+    saved_as = None
+    try:
+        CONSULT_DOCS_DIR.mkdir(exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d")
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", filename or "document")
+        saved_as = f"{stamp}_{safe}"
+        target = CONSULT_DOCS_DIR / saved_as
+        n = 1
+        while target.exists():
+            n += 1
+            saved_as = f"{stamp}_{n}-{safe}"
+            target = CONSULT_DOCS_DIR / saved_as
+        target.write_bytes(data)
+        (CONSULT_DOCS_DIR / (saved_as + ".brief.md")).write_text(
+            f"# {filename}\n\nUploaded {stamp} for consultation "
+            f"analysis ({len(text)} characters"
+            f"{', condensed to this brief' if condensed else ''}).\n\n"
+            + brief, encoding="utf-8")
+    except Exception:
+        saved_as = None  # analysis still works; saving is best-effort
     return {"ok": True, "doc_id": doc_id, "filename": filename,
-            "chars": len(text), "condensed": condensed}
+            "chars": len(text), "condensed": condensed,
+            "saved_as": saved_as}
 
 
 def handle_consult(body):

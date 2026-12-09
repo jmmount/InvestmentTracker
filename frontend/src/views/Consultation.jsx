@@ -92,7 +92,9 @@ export default function Consultation() {
         Discuss the portfolio and watchlist with the model — it sees the same
         live numbers as the Portfolio and Watchlist views. Attach a document
         (10-K, earnings release, article) and it will analyze it as a
-        financial analyst. Educational discussion, not financial advice.
+        financial analyst. Attached documents are also saved to the
+        Investment Documents folder in Google Drive. Educational
+        discussion, not financial advice.
       </p>
       <div className="chat-log" ref={logRef}>
         {messages.length === 0 && (
@@ -125,7 +127,8 @@ export default function Consultation() {
       {doc && (
         <p className="hint">
           Attached: {doc.filename} ({doc.chars.toLocaleString()} characters
-          {doc.condensed ? ', condensed to an analyst brief' : ''}){' '}
+          {doc.condensed ? ', condensed to an analyst brief' : ''})
+          {doc.saved_as ? ' — saved for Drive sync' : ''}{' '}
           <button type="button" className="chip" onClick={() => setDoc(null)}>Remove</button>
         </p>
       )}
