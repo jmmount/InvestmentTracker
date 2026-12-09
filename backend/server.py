@@ -63,9 +63,10 @@ Endpoints:
   DELETE /api/watchlist?ticker=X -> remove the ticker and its cached
                                    metrics
 
-The uploaded statement PDF is never stored: it is parsed from a temp
-file that is deleted right after parsing, and the confirm step only
-ever sees the parsed lot list, never the PDF itself.
+Uploaded statement PDFs are saved under backend/documents/ (named by
+statement period) and synced to the "Investment Documents" Drive
+folder by Muse, per Jason's Dec 8, 2026 direction. The confirm step
+still only ever sees the parsed lot list, never the PDF itself.
 
 Run:  python3 backend/server.py [--port 8768]
 """
@@ -436,8 +437,8 @@ def handle_upload_statement(body, content_type):
     """Parse an uploaded statement PDF and return the preview: every
     lot it would insert, each flagged new / already-imported /
     already-in-db, plus the rows that need review and will NOT be
-    written. The PDF is parsed from a temp file that is deleted before
-    this returns; nothing is written to the DB."""
+    written. Nothing is written to the DB. On a successful parse the
+    PDF is saved under backend/documents/ for the Drive sync."""
     try:
         filename, data = _parse_multipart(body, content_type)
     except ValueError as e:
@@ -494,7 +495,17 @@ def handle_upload_statement(body, content_type):
     finally:
         db.close()
     unhandled = parsed["unhandled"] + sp_unhandled
+    saved_as = None
+    try:
+        CONSULT_DOCS_DIR.mkdir(exist_ok=True)
+        period = re.sub(r"[^A-Za-z0-9._-]+", "-",
+                        str(parsed.get("statement_period") or "unknown"))
+        saved_as = f"fidelity-statement_{period}.pdf"
+        (CONSULT_DOCS_DIR / saved_as).write_bytes(data)
+    except Exception:
+        saved_as = None  # preview still works; saving is best-effort
     return {"ok": True,
+            "saved_as": saved_as,
             "statement_period": parsed["statement_period"],
             "filename": filename,
             "lots": lots,
@@ -714,10 +725,10 @@ CONSULT_MAX_TURNS = 10
 # {filename, brief, chars}. The brief is the document text itself when
 # short, or a model-condensed analyst brief when long.
 CONSULT_DOCS = {}
-# Uploaded consultation documents are also saved here (original file +
-# analyst-brief sidecar) and synced to the "Investment Documents"
-# Drive folder by Muse. Fidelity statement PDFs are a different path
-# and remain never-persisted.
+# Uploaded documents are also saved here and synced to the
+# "Investment Documents" Drive folder by Muse: consultation documents
+# (original file + analyst-brief sidecar) and Fidelity statement PDFs
+# (named by statement period).
 CONSULT_DOCS_DIR = HERE / "documents"
 CONSULT_DOC_CONDENSE_OVER = 24000   # chars; longer docs get condensed
 CONSULT_DOC_MAX_CHARS = 400000      # hard cap on extracted text

@@ -7,8 +7,9 @@ import { API_BASE } from '../config.js'
 // exactly what would be written (each lot with ticker, date, shares,
 // price and type, plus any rows that need review and will NOT be
 // written). Nothing is written until Confirm is tapped, and only the
-// checked lots go in. The PDF itself is never stored — the backend
-// parses it from a temp file and deletes it right after.
+// checked lots go in. The PDF is also saved to the Investment
+// Documents folder in Google Drive (via the backend documents folder
+// and Muse's sync).
 const UPLOAD_URL = `${API_BASE}/api/upload-statement`
 const CONFIRM_URL = `${API_BASE}/api/upload-statement/confirm`
 
@@ -117,7 +118,8 @@ export default function UploadStatement() {
       <p className="hint">
         Pick a monthly Fidelity statement PDF. The app shows you exactly
         what it would write to the database first — nothing is inserted
-        until you confirm. The PDF itself is never stored.
+        until you confirm. The PDF is also saved to the Investment
+        Documents folder in Google Drive.
       </p>
 
       {phase === 'idle' || phase === 'uploading' ? (
