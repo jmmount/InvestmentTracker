@@ -14,10 +14,11 @@ import { MiniBars, MiniLine } from '../components/charts.jsx'
 // the 10-year revenue CAGR (whose history is the annual revenue
 // series, shown as a line chart on click) and quarterly YoY for the
 // last four quarters (shown as a bar chart on click); the other
-// metrics expand to a history table. A reference dropdown at the top
-// of the page explains the eight headline metrics (name, formula,
-// narrative — the first five in Jason's wording, the last three drafted
-// the same way and approved by him). Fundamentals come from
+// metrics expand to a history table. Cards sit behind sector
+// accordions — tap a sector to show its companies. A reference
+// dropdown at the top of the page explains the sixteen headline
+// metrics (name, formula, narrative — the first five in Jason's
+// wording, the rest drafted the same way and approved by him). Fundamentals come from
 // SEC EDGAR; price, changes and the Graham number come from the
 // tracker's own price feed — the citation at the bottom of this view
 // says exactly that, and each card links to its company's own EDGAR
@@ -31,18 +32,25 @@ const REORDER_URL = `${API_BASE}/api/watchlist/reorder`
 const METRIC_ORDER = [
   'current_ratio',
   'debt_to_equity',
+  'interest_coverage',
+  'net_debt_ebitda',
   'free_cash_flow',
+  'fcf_margin',
   'revenue_cagr_10y',
   'revenue_growth_yoy',
-  'return_on_equity',
-  'rnd_share',
+  'gross_margin',
+  'operating_margin',
   'net_margin',
+  'return_on_equity',
+  'roic',
+  'rnd_share',
+  'payout_ratio',
+  'share_count_5y',
 ]
 
-// Reference definitions for the eight headline metrics. The first five
-// are in Jason's wording verbatim; the last three (revenue CAGR, R&D
-// share, net margin) were drafted the same way and approved by him
-// Nov 27, 2026. They name Yahoo Finance tabs as places to find
+// Reference definitions for the sixteen headline metrics. The first
+// five are in Jason's wording verbatim; the rest were drafted the
+// same way and approved by him (Nov 27 and Dec 9, 2026). They name Yahoo Finance tabs as places to find
 // the metrics — the numbers on the cards still come from SEC EDGAR
 // (see the citation at the bottom of the page), never from Yahoo.
 const REFERENCE_CARDS = [
@@ -86,6 +94,46 @@ const REFERENCE_CARDS = [
     formula: 'Net Margin = Net Income / Revenue',
     narrative: "Net margin is the profit a company keeps from each dollar of sales after all costs, interest, and taxes. You can find net income and revenue on the Yahoo Finance Income Statement. For financial health, a stable or expanding margin signals pricing power and cost control, while a shrinking one warns that growth is being bought at the expense of profit. For growth potential, high margins fund reinvestment from within — the company can grow without borrowing or diluting shareholders. One caution: a single year's margin can be distorted by one-off gains or charges, so look at the trend across years rather than one figure alone.",
   },
+  {
+    name: 'Gross Margin',
+    formula: 'Gross Margin = Gross Profit / Revenue',
+    narrative: 'Gross margin is what remains of each sales dollar after the direct cost of making the product or delivering the service. You can find gross profit and revenue on the Yahoo Finance Income Statement. For financial health, a high and stable gross margin signals pricing power — the company can hold its prices while input costs move. For growth potential, gross margin is the ceiling every other margin lives under: a business that keeps only 20 cents of gross profit per sales dollar has little room to fund R&D, marketing, and profit, while one keeping 70 cents can reinvest aggressively and still earn. Compare within a sector — software and retail live in different worlds here.',
+  },
+  {
+    name: 'Operating Margin',
+    formula: 'Operating Margin = Operating Income / Revenue',
+    narrative: 'Operating margin is the profit from the core business itself, after operating expenses like R&D and selling costs but before interest and taxes. You can find operating income on the Yahoo Finance Income Statement. For financial health, it strips out financing choices and one-off items, so it shows whether the underlying operation earns money. For growth potential, a rising operating margin as revenue grows means the business is gaining operating leverage — each new sales dollar costs less to serve than the last. Read it next to gross margin: the gap between them is what the company spends running itself.',
+  },
+  {
+    name: 'Interest Coverage',
+    formula: 'Interest Coverage = Operating Income / Interest Expense',
+    narrative: 'Interest coverage asks whether operating earnings comfortably pay the interest bill. You can find operating income and interest expense on the Yahoo Finance Income Statement. For financial health, coverage above roughly 3x is comfortable; near 1x, a bad year puts debt payments in question. For growth potential, strong coverage means the company could borrow for expansion if it wanted to — the option is valuable even unused. Two cautions: for banks and insurers, interest is a raw material rather than a burden, so the ratio means little there; and a company with almost no debt can show an enormous coverage number that says more about its balance sheet than its earnings.',
+  },
+  {
+    name: 'Net Debt / EBITDA',
+    formula: 'Net Debt / EBITDA = (Total Debt − Cash) / (Operating Income + Depreciation & Amortization)',
+    narrative: 'Net debt to EBITDA expresses leverage in years of cash earnings: how long it would take to repay net debt if every dollar of EBITDA went to lenders. You can build it from the Yahoo Finance Balance Sheet and Income Statement. For financial health, under about 3x is generally comfortable; a negative number means the company holds more cash than debt. For growth potential, low leverage leaves room to fund expansion or survive a downturn without issuing shares at a bad price. Read it beside debt-to-equity: that ratio compares debt to the equity cushion, this one compares debt to the earnings that must service it.',
+  },
+  {
+    name: 'Return on Invested Capital (ROIC)',
+    formula: 'ROIC = Operating Income × (1 − Tax Rate) / Average (Equity + Total Debt)',
+    narrative: 'ROIC measures the after-tax return a company earns on all the capital tied up in the business — shareholders\' equity plus borrowed money. It is harder to find precomputed on Yahoo Finance; build it from the Income Statement and Balance Sheet. For growth potential, a business earning a high ROIC can reinvest its profits at that same high rate, which is how compounding machines are made; growth at a low ROIC destroys value even while revenue climbs. For financial health, compare ROIC with the cost of capital (roughly 8–10% for most companies): above it, the business creates value; below it, it quietly consumes it. Unlike ROE, debt cannot inflate ROIC, because borrowed capital counts in the denominator.',
+  },
+  {
+    name: 'Free Cash Flow Margin',
+    formula: 'Free Cash Flow Margin = Free Cash Flow / Revenue',
+    narrative: 'FCF margin turns free cash flow into a rate: how many cents of spendable cash each sales dollar produces after capital expenditures. You can build it from the Yahoo Finance Cash Flow statement and Income Statement. For financial health, a positive and stable FCF margin means the business funds itself with room to spare. For growth potential, it shows whether growth pays for itself — a company growing revenue 20% at a negative FCF margin is buying growth with outside money, while one growing at a 20% FCF margin finances its own expansion. Capital-heavy buildout phases (new data centers, new plants) can depress it for a few years; judge whether the spending is building something.',
+  },
+  {
+    name: 'Dividend Payout Ratio',
+    formula: 'Dividend Payout Ratio = Dividends Paid / Net Income',
+    narrative: 'The payout ratio is the share of profit handed back to shareholders as dividends. You can find dividends paid on the Yahoo Finance Cash Flow statement and net income on the Income Statement. For financial health, a payout comfortably under 100% leaves a cushion for a bad year; a payout above earnings means the dividend is funded from cash reserves or borrowing, which cannot last. For growth potential, a low payout in a profitable company means most earnings are being reinvested — good if the ROIC is high, wasteful if it is not. Mature, slow-growth companies often pay out most of their earnings by design, so judge the ratio against the company\'s stage, not an absolute line.',
+  },
+  {
+    name: 'Share Count Change (5-yr)',
+    formula: 'Share Count Change (5-yr) = Shares Outstanding Latest Year / Shares Outstanding 5 Years Earlier − 1',
+    narrative: 'This tracks whether the share count is shrinking or growing over five years — buybacks on one side, dilution on the other. You can find shares outstanding on the Yahoo Finance Statistics tab and in the Income Statement share counts. For growth potential, a shrinking count means each remaining share claims a bigger slice of the same business, quietly compounding per-share value. For financial health, steady dilution — especially from stock compensation — is a real cost transferred from owners to employees, and it can erase the benefit of earnings growth per share. Read it with free cash flow: buybacks funded by genuine FCF are discipline; buybacks funded by debt while the count still grows are theatre.',
+  },
 ]
 
 const REFERENCE_VIDEO = {
@@ -97,6 +145,12 @@ function formatValue(metric, value) {
   if (value == null) return '—'
   if (metric.format === 'x') return `${value.toFixed(2)}×`
   if (metric.format === 'pct') return `${value >= 0 ? '+' : '−'}${Math.abs(value).toFixed(1)}%`
+  if (metric.format === 'shares') {
+    const abs = Math.abs(value)
+    if (abs >= 1e9) return `${(value / 1e9).toFixed(2)}B sh`
+    if (abs >= 1e6) return `${(value / 1e6).toFixed(1)}M sh`
+    return `${value.toLocaleString('en-US')} sh`
+  }
   if (metric.format === 'usd') {
     const abs = Math.abs(value)
     if (abs >= 1e9) return `$${(value / 1e9).toFixed(2)}B`
@@ -234,7 +288,7 @@ function WatchlistCard({ item, onDelete, onRefresh, busy, dragging, onGripDown, 
               <MetricRow
                 key={k}
                 metric={item.metrics[k]}
-                chart={k === 'revenue_growth_yoy' ? 'bars' : k === 'revenue_cagr_10y' ? 'line' : undefined}
+                chart={k === 'revenue_growth_yoy' ? 'bars' : (k === 'revenue_cagr_10y' || k === 'share_count_5y') ? 'line' : undefined}
               />
             ))}
           </div>
@@ -250,8 +304,26 @@ function WatchlistCard({ item, onDelete, onRefresh, busy, dragging, onGripDown, 
   )
 }
 
+const sectorOf = (item) => item.sector || 'Unclassified'
+
+// Cards grouped behind sector accordions: sectors alphabetical,
+// Unclassified last; within a sector the saved card order stands.
+function sectorGroups(items) {
+  const bySector = new Map()
+  for (const item of items) {
+    const sector = sectorOf(item)
+    if (!bySector.has(sector)) bySector.set(sector, [])
+    bySector.get(sector).push(item)
+  }
+  return [...bySector.entries()]
+    .sort(([a], [b]) => (a === 'Unclassified') - (b === 'Unclassified')
+      || a.localeCompare(b))
+    .map(([sector, group]) => ({ sector, items: group }))
+}
+
 export default function Watchlist() {
   const [items, setItems] = useState(null)
+  const [openSectors, setOpenSectors] = useState(() => new Set())
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [ticker, setTicker] = useState('')
@@ -279,15 +351,19 @@ export default function Watchlist() {
   function gripDown(e, symbol) {
     if (busy || !items || dragRef.current) return
     e.preventDefault()
-    const rects = items.map((i) => {
+    // Dragging reorders within the card's sector group; the saved
+    // order is the groups flattened back together.
+    const dragged = items.find((i) => i.ticker === symbol)
+    const groupItems = items.filter((i) => sectorOf(i) === sectorOf(dragged))
+    const rects = groupItems.map((i) => {
       const el = cardEls.current.get(i.ticker)
       const r = el ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 }
       return { ticker: i.ticker, left: r.left, top: r.top, width: r.width, height: r.height,
                cx: r.left + r.width / 2, cy: r.top + r.height / 2 }
     })
-    const startIndex = items.findIndex((i) => i.ticker === symbol)
+    const startIndex = groupItems.findIndex((i) => i.ticker === symbol)
     const d = {
-      ticker: symbol, pointerId: e.pointerId,
+      ticker: symbol, pointerId: e.pointerId, sector: sectorOf(dragged),
       startX: e.clientX, startY: e.clientY, lastX: e.clientX, lastY: e.clientY,
       startIndex, rects, shiftX: 0, shiftY: 0, moved: false, raf: 0,
     }
@@ -343,22 +419,24 @@ export default function Watchlist() {
     const target = dragTarget(d)
     setItems((prev) => {
       if (!prev) return prev
-      const from = prev.findIndex((i) => i.ticker === d.ticker)
+      const group = prev.filter((i) => sectorOf(i) === d.sector)
+      const from = group.findIndex((i) => i.ticker === d.ticker)
       if (from === -1 || from === target) return prev
       // FLIP: remember where every sibling sits before the reorder.
       flipRef.current = new Map([...cardEls.current].map(([t, el]) => {
         const r = el.getBoundingClientRect()
         return [t, { left: r.left, top: r.top }]
       }))
-      const next = [...prev]
-      const [moved] = next.splice(from, 1)
-      next.splice(target, 0, moved)
+      const nextGroup = [...group]
+      const [moved] = nextGroup.splice(from, 1)
+      nextGroup.splice(target, 0, moved)
       const slotFrom = d.rects[d.startIndex]
       const slotTo = d.rects[target]
       d.shiftX = slotTo.left - slotFrom.left
       d.shiftY = slotTo.top - slotFrom.top
       d.moved = true
-      return next
+      return sectorGroups(prev).flatMap((g) =>
+        g.sector === d.sector ? nextGroup : g.items)
     })
     paintDrag(d)
   }
@@ -620,24 +698,60 @@ export default function Watchlist() {
       )}
       {!loading && !error && items && items.length > 0 && (
         <>
-          <p className="muted watchlist-drag-hint">Drag a card's grip to reorder — the app remembers your order.</p>
-          <div className="holdings">
-            {items.map((item) => (
-              <WatchlistCard
-                key={item.ticker}
-                item={item}
-                onDelete={() => deleteItem(item.ticker)}
-                onRefresh={() => refreshItem(item.ticker)}
-                busy={busy}
-                dragging={dragTicker === item.ticker}
-                onGripDown={(e) => gripDown(e, item.ticker)}
-                cardRef={(el) => {
-                  if (el) cardEls.current.set(item.ticker, el)
-                  else cardEls.current.delete(item.ticker)
-                }}
-              />
-            ))}
-          </div>
+          <p className="muted watchlist-drag-hint">Tap a sector to see its companies. Drag a card's grip to reorder within its sector — the app remembers your order.</p>
+          {sectorGroups(items).map(({ sector, items: group }) => {
+            const open = openSectors.has(sector)
+            const below = group.filter((i) =>
+              i.price != null && i.graham != null && i.price < i.graham).length
+            return (
+              <section key={sector} className="sector-group">
+                <button
+                  type="button"
+                  className="sector-head"
+                  aria-expanded={open}
+                  onClick={() => setOpenSectors((prev) => {
+                    const next = new Set(prev)
+                    if (next.has(sector)) next.delete(sector)
+                    else next.add(sector)
+                    return next
+                  })}
+                >
+                  <span className="sector-head-main">
+                    <span className="sector-name">{sector}</span>
+                    <span className="sector-meta">
+                      {group.length} {group.length === 1 ? 'company' : 'companies'}
+                      {below > 0 && ` · ${below} below Graham`}
+                    </span>
+                    {!open && (
+                      <span className="sector-tickers">
+                        {group.map((i) => i.ticker).join(' · ')}
+                      </span>
+                    )}
+                  </span>
+                  <span className="watchlist-chevron" aria-hidden="true">{open ? '▾' : '▸'}</span>
+                </button>
+                {open && (
+                  <div className="holdings">
+                    {group.map((item) => (
+                      <WatchlistCard
+                        key={item.ticker}
+                        item={item}
+                        onDelete={() => deleteItem(item.ticker)}
+                        onRefresh={() => refreshItem(item.ticker)}
+                        busy={busy}
+                        dragging={dragTicker === item.ticker}
+                        onGripDown={(e) => gripDown(e, item.ticker)}
+                        cardRef={(el) => {
+                          if (el) cardEls.current.set(item.ticker, el)
+                          else cardEls.current.delete(item.ticker)
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
+              </section>
+            )
+          })}
         </>
       )}
       <p className="footnote">

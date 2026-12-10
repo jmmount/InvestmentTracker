@@ -144,7 +144,7 @@ def fetch_companyfacts(cik):
 # Metric computation — pure functions over a companyfacts dict.
 # ---------------------------------------------------------------------------
 
-def _annual_series(us_gaap, tag, fallback_tags=()):
+def _annual_series(us_gaap, tag, fallback_tags=(), unit="USD"):
     """{end_year: value} from 10-K FY entries, latest filed wins per
     end-year. Keyed by the year of `end`, NOT by `fy` — `fy` is the
     filing year, so a 2015 10-K carries its 2013-2015 comparatives
@@ -155,7 +155,7 @@ def _annual_series(us_gaap, tag, fallback_tags=()):
         data = (us_gaap or {}).get(t)
         if not data:
             continue
-        vals = (data.get("units") or {}).get("USD") or []
+        vals = (data.get("units") or {}).get(unit) or []
         best = {}
         for e in vals:
             if e.get("form") != "10-K" or e.get("fp") != "FY":
@@ -284,13 +284,40 @@ def compute_metrics(facts, cik):
     lt = _annual_series(us_gaap, "LongTermDebt",
                         ["LongTermDebtNoncurrent"])
     ltc = _annual_series(us_gaap, "LongTermDebtCurrent")
-    eq = _annual_series(us_gaap, "StockholdersEquity")
+    eq = _annual_series(
+        us_gaap, "StockholdersEquity",
+        ["StockholdersEquityIncludingPortionAttributableTo"
+         "NoncontrollingInterest"])
     ni = _annual_series(us_gaap, "NetIncomeLoss")
     ocf = _annual_series(
         us_gaap, "NetCashProvidedByUsedInOperatingActivities")
     capex = _annual_series(
         us_gaap, "PaymentsToAcquirePropertyPlantAndEquipment")
     rnd = _annual_series(us_gaap, "ResearchAndDevelopmentExpense")
+    gross = _annual_series(us_gaap, "GrossProfit")
+    cost_rev = _annual_series(
+        us_gaap, "CostOfRevenue", ["CostOfGoodsAndServicesSold"])
+    op_inc = _annual_series(us_gaap, "OperatingIncomeLoss")
+    interest = _annual_series(
+        us_gaap, "InterestExpense", ["InterestExpenseDebt"])
+    tax = _annual_series(us_gaap, "IncomeTaxExpenseBenefit")
+    pretax = _annual_series(
+        us_gaap,
+        "IncomeLossFromContinuingOperationsBeforeIncomeTaxes"
+        "ExtraordinaryItemsNoncontrollingInterest",
+        ["IncomeLossFromContinuingOperationsBeforeIncomeTaxes"
+         "MinorityInterest"])
+    dna = _annual_series(
+        us_gaap, "DepreciationDepletionAndAmortization",
+        ["Depreciation"])
+    cash = _annual_series(
+        us_gaap, "CashAndCashEquivalentsAtCarryingValue")
+    div_paid = _annual_series(
+        us_gaap, "PaymentsOfDividendsCommonStock",
+        ["PaymentsOfDividends"])
+    shares = _annual_series(
+        us_gaap, "WeightedAverageNumberOfSharesOutstandingBasic",
+        ["EntityCommonStockSharesOutstanding"], unit="shares")
 
     notes = []
     if revenue and "RevenueFromContractWithCustomerExcludingAssessedTax" in us_gaap:
@@ -309,15 +336,21 @@ def compute_metrics(facts, cik):
     metrics["current_ratio"] = _metric(
         "Current ratio", "x", cr, lambda y: f"FY{y}")
 
+    def total_debt(y):
+        """Tagged debt for a year, or None when the filer tags no
+        debt at all that year (unknown, not zero)."""
+        if y not in lt and y not in ltc and y not in dc:
+            return None
+        return (dc.get(y) or 0) + (lt.get(y) or 0) + (ltc.get(y) or 0)
+
     debt_years = sorted(set(lt) | set(ltc) | set(eq))
     de = {}
     for y in debt_years:
         if y not in eq or not eq[y]:
             continue
-        # A year with no debt tag at all is unknown debt, not zero debt.
-        if y not in lt and y not in ltc and y not in dc:
+        debt = total_debt(y)
+        if debt is None:
             continue
-        debt = (dc.get(y) or 0) + (lt.get(y) or 0) + (ltc.get(y) or 0)
         de[y] = debt / eq[y]
     metrics["debt_to_equity"] = _metric(
         "Debt to equity", "x", de, lambda y: f"FY{y}")
@@ -380,6 +413,92 @@ def compute_metrics(facts, cik):
           for y in sorted(set(ni) & set(revenue)) if revenue[y]}
     metrics["net_margin"] = _metric(
         "Net margin", "pct", nm, lambda y: f"FY{y}")
+
+    # Gross profit: the GrossProfit tag where the filer tags it,
+    # revenue minus cost of revenue where it does not.
+    gp = dict(gross)
+    for y in sorted(set(revenue) & set(cost_rev)):
+        gp.setdefault(y, revenue[y] - cost_rev[y])
+    gm = {y: gp[y] / revenue[y] * 100
+          for y in sorted(set(gp) & set(revenue)) if revenue[y]}
+    metrics["gross_margin"] = _metric(
+        "Gross margin", "pct", gm, lambda y: f"FY{y}")
+
+    om = {y: op_inc[y] / revenue[y] * 100
+          for y in sorted(set(op_inc) & set(revenue)) if revenue[y]}
+    metrics["operating_margin"] = _metric(
+        "Operating margin", "pct", om, lambda y: f"FY{y}")
+
+    ic = {y: op_inc[y] / interest[y]
+          for y in sorted(set(op_inc) & set(interest))
+          if interest[y] and interest[y] > 0}
+    metrics["interest_coverage"] = _metric(
+        "Interest coverage", "x", ic, lambda y: f"FY{y}")
+
+    # ROIC: after-tax operating profit over average invested capital
+    # (equity + tagged debt). The tax rate is the filer's own
+    # effective rate when pretax income is positive, clamped to
+    # 0-50%; otherwise the 21% statutory rate stands in.
+    roic = {}
+    roic_statutory = False
+    for y in sorted(set(op_inc) & set(eq)):
+        debt = total_debt(y)
+        debt_prev = total_debt(y - 1)
+        if debt is None or debt_prev is None or (y - 1) not in eq:
+            continue
+        ic_avg = ((eq[y] + debt) + (eq[y - 1] + debt_prev)) / 2
+        if not ic_avg:
+            continue
+        if y in tax and y in pretax and pretax[y] and pretax[y] > 0:
+            rate = min(0.5, max(0.0, tax[y] / pretax[y]))
+        else:
+            rate = 0.21
+            roic_statutory = True
+        roic[y] = op_inc[y] * (1 - rate) / ic_avg * 100
+    metrics["roic"] = _metric(
+        "Return on invested capital (ROIC)", "pct", roic,
+        lambda y: f"FY{y}")
+    if roic_statutory and roic:
+        notes.append(
+            "ROIC uses the 21% statutory tax rate for years where "
+            "the filer's effective rate cannot be computed from "
+            "tagged pretax income.")
+
+    fm = {y: fcf[y] / revenue[y] * 100
+          for y in sorted(set(fcf) & set(revenue)) if revenue[y]}
+    metrics["fcf_margin"] = _metric(
+        "Free cash flow margin", "pct", fm, lambda y: f"FY{y}")
+
+    nd = {}
+    for y in sorted(set(op_inc) & set(dna)):
+        debt = total_debt(y)
+        ebitda = op_inc[y] + dna[y]
+        if debt is None or not ebitda or ebitda <= 0:
+            continue
+        nd[y] = (debt - (cash.get(y) or 0)) / ebitda
+    metrics["net_debt_ebitda"] = _metric(
+        "Net debt / EBITDA", "x", nd, lambda y: f"FY{y}")
+
+    pr = {y: div_paid[y] / ni[y] * 100
+          for y in sorted(set(div_paid) & set(ni))
+          if ni[y] and ni[y] > 0}
+    metrics["payout_ratio"] = _metric(
+        "Dividend payout ratio", "pct", pr, lambda y: f"FY{y}")
+
+    if len(shares) >= 2:
+        latest_year = max(shares)
+        base_year = latest_year - 5
+        if base_year in shares and shares[base_year]:
+            change = (shares[latest_year] / shares[base_year] - 1) * 100
+            metrics["share_count_5y"] = {
+                "label": "Share count change (5-yr)",
+                "format": "pct",
+                "latest": {"period": f"FY{base_year}–FY{latest_year}",
+                           "value": change},
+                "series": [{"period": f"FY{y}", "value": v}
+                           for y, v in _window(shares).items()],
+                "history_format": "shares",
+            }
 
     thin = [m["label"] for m in metrics.values()
             if len(m["series"]) < 3]
