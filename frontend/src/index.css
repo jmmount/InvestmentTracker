@@ -250,6 +250,20 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e3e9ee; w
 .watchlist-toggle-main { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
 .watchlist-toggle-main .holding-name { margin: 0; min-height: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .watchlist-sector { font-size: 0.78rem; color: #5a6a78; }
+/* Sector accordions: a full-width header per sector (name, company
+   count, below-Graham count, ticker preview while collapsed); the
+   sector's cards render in the usual grid underneath when open. */
+.sector-group { margin-bottom: 14px; }
+.sector-head {
+  display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 12px 14px; background: #fff; border: 1px solid #dfe5df; border-radius: 12px;
+  text-align: left; cursor: pointer;
+}
+.sector-head-main { display: flex; flex-direction: column; min-width: 0; }
+.sector-name { font-weight: 700; font-size: 1.02rem; }
+.sector-meta { font-size: 0.82rem; color: #5a6a78; }
+.sector-tickers { font-size: 0.8rem; color: #8a97a3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sector-group .holdings { margin-top: 10px; }
 .watchlist-chevron { color: #5a6a78; font-size: 0.9rem; }
 .watchlist-detail { margin-top: 10px; }
 .watchlist-detail-actions { display: flex; justify-content: flex-end; margin-bottom: 10px; }
