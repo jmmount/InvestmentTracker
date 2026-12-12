@@ -11,6 +11,7 @@ const SECTOR_COLORS = {
   Energy: '#7d5ba6',
   Industrial: '#3d8b8b',
   Healthcare: '#c0527d',
+  Cash: '#4b5563',
 }
 
 export function sectorColor(sector) {
@@ -48,7 +49,7 @@ export function DonutChart({ sectors, total }) {
   }
   return (
     <div className="donut-wrap chart-hover" ref={wrapRef} onMouseMove={move} onMouseLeave={() => setTip(null)}>
-      <svg viewBox="0 0 200 200" className="donut" role="img" aria-label="Allocation by sector">
+      <svg viewBox="0 0 200 200" className="donut" role="img" aria-label="Allocation">
         <g transform="rotate(-90 100 100)">
           {slices.map((s) => (
             <circle

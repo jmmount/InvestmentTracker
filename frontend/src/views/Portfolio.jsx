@@ -116,6 +116,10 @@ function DividendsCard() {
 
 export default function Portfolio({ data: d, loading }) {
   const positions = [...d.positions].sort((a, b) => b.value - a.value)
+  // Cash (SPAXX) gets its own donut slice; percentages are of holdings + cash.
+  // The stat totals above stay holdings-only, with cash on its own line.
+  const cash = d.cash && d.cash.balance > 0 ? d.cash.balance : 0
+  const allocation = cash ? { ...d.sectors, Cash: cash } : d.sectors
   return (
     <section>
       <div className="stats">
@@ -152,8 +156,8 @@ export default function Portfolio({ data: d, loading }) {
 
       <div className="charts">
         <div className="card">
-          <h2>Allocation by sector</h2>
-          <DonutChart sectors={d.sectors} total={d.total_value} />
+          <h2>Allocation</h2>
+          <DonutChart sectors={allocation} total={d.total_value + cash} />
         </div>
         <div className="card">
           <h2>Gain / loss by holding</h2>
