@@ -30,6 +30,7 @@ body {
 fieldset.field { border: 0; padding: 0; margin: 0 0 14px; }
 
 .field input[type="text"],
+.field input[type="search"],
 .field input[type="number"],
 .field input[type="date"],
 .field select {
@@ -82,8 +83,9 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e3e9ee; w
 /* --- SPA shell + portfolio dashboard --- */
 .page.wide { max-width: 880px; }
 
-.tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
 .tab {
+  flex: 0 1 auto; min-width: 0; max-width: 100%;
   padding: 9px 18px;
   border-radius: 999px;
   border: 1px solid #b9c6cf;
@@ -156,17 +158,32 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e3e9ee; w
 .footnote { color: #5a6a78; font-size: 0.85rem; margin-top: 16px; }
 
 /* Consultation chat */
-.chat-log { display: flex; flex-direction: column; gap: 8px; max-height: 420px; overflow-y: auto; padding: 6px 2px; margin-bottom: 10px; }
-.msg { max-width: 85%; padding: 8px 12px; border-radius: 12px; line-height: 1.45; white-space: normal; }
+.chat-log { display: flex; flex-direction: column; gap: 8px; max-height: 420px; overflow-y: auto; padding: 6px 2px; margin-bottom: 10px; min-width: 0; }
+.msg { max-width: 85%; min-width: 0; padding: 8px 12px; border-radius: 12px; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; }
 .msg.user { align-self: flex-end; background: #14532d; color: #fff; border-bottom-right-radius: 4px; }
 .msg.model { align-self: flex-start; background: #eef3ee; color: #1c2733; border-bottom-left-radius: 4px; }
 .msg.muted { color: #5a6a78; font-style: italic; }
-.chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
-.chip { border: 1px solid #b9c6bb; background: #fff; color: #14532d; border-radius: 999px; padding: 6px 12px; cursor: pointer; font-size: 0.88rem; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; min-width: 0; }
+/* Chips carry long labels (suggestions, saved titles, company names):
+   cap them at the container width and let the text wrap inside the
+   pill instead of spilling out of the card. */
+.chip { display: inline-block; max-width: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; text-align: left; line-height: 1.35; border: 1px solid #b9c6bb; background: #fff; color: #14532d; border-radius: 999px; padding: 6px 12px; cursor: pointer; font-size: 0.88rem; }
 .chip:hover { background: #eef3ee; }
-.chat-form { display: flex; gap: 8px; }
-.chat-form input { flex: 1; padding: 10px 12px; border: 1px solid #b9c6bb; border-radius: 8px; font-size: 1rem; }
-.chat-form .submit { margin: 0; }
+.chips .chip { flex: 0 1 auto; }
+/* Saved-list / header rows: title + rename/delete chips wrap as a row. */
+.card .hint { overflow-wrap: anywhere; }
+.card .hint .chip { margin: 2px 0; vertical-align: middle; }
+/* Input + Send + Attach: wrap instead of squeezing. .submit is
+   width:100% globally, so in this row it must size to its label. */
+.chat-form { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.chat-form input[type="text"] { flex: 1 1 180px; min-width: 0; padding: 10px 12px; border: 1px solid #b9c6bb; border-radius: 8px; font-size: 1rem; }
+.chat-form .submit { width: auto; flex: 0 1 auto; min-width: 0; margin: 0; padding: 10px 18px; }
+.chat-form .chip { flex: 0 1 auto; align-self: stretch; }
+@media (max-width: 560px) {
+  .chat-form input[type="text"] { flex-basis: 100%; }
+  .chat-form .submit, .chat-form .chip { flex: 1 1 0; text-align: center; }
+  .msg { max-width: 100%; }
+}
 
 .chart-hover { position: relative; }
 .chart-tip { position: absolute; z-index: 5; pointer-events: none; background: #1c2733; color: #eef3f7; padding: 6px 10px; border-radius: 8px; font-size: 0.85rem; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25); white-space: normal; max-width: 75vw; }
@@ -293,3 +310,10 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e3e9ee; w
 .reference-card h3 { margin: 0 0 6px; font-size: 1rem; }
 .reference-formula { margin: 0 0 8px; font-size: 0.85rem; }
 .reference-card p:last-child { margin: 0; font-size: 0.9rem; line-height: 1.45; }
+
+/* Ticker focus picker above the Warren composer: label + native
+   select + clear chip, wrapping so nothing leaves the card. */
+.ticker-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; min-width: 0; }
+.ticker-picker label { font-weight: 700; font-size: 0.9rem; }
+.ticker-picker select { flex: 1 1 160px; min-width: 0; max-width: 100%; padding: 8px 10px; border: 1px solid #b9c6bb; border-radius: 8px; font-size: 1rem; background: #fff; }
+.ticker-picker .chip { flex: 0 1 auto; }

@@ -1263,7 +1263,35 @@ def handle_consult(body):
             "dcf": x["dcf"], "below_dcf": x["below_dcf"],
         } for x in p["positions"]],
     }
+    # Optional focus ticker: Jason picks a holding/watchlist name and
+    # frames the question around it. Only tickers present in his own
+    # portfolio/watchlist context are honored; anything else is ignored.
+    focus = (body.get("focus_ticker") or "").strip().upper()
+    focus_item = None
+    if focus:
+        for x in context["positions"]:
+            if x["ticker"] == focus:
+                focus_item = {"ticker": focus, "held": True, **x}
+                break
+        if focus_item is None:
+            for x in watchlist:
+                if x.get("ticker") == focus:
+                    focus_item = {"ticker": focus, "held": False, **x}
+                    break
+    if focus_item:
+        context["focus_ticker"] = focus_item
     system = WARREN_SYSTEM + json.dumps(context)
+    if focus_item:
+        system += (
+            "\n\nJason has framed this question around "
+            + focus_item["ticker"]
+            + " (see focus_ticker in the JSON: price, DCF value, "
+            "EDGAR metrics, and position size if he holds it). "
+            "Scope your answer to that company first; bring in the "
+            "rest of the portfolio or watchlist only for comparison "
+            "where it sharpens the judgment. If the focus data "
+            "does not cover something he asks, say so plainly "
+            "rather than inventing a figure.")
     db = sqlite3.connect(DB_PATH)
     try:
         doc = _consult_doc(db, body.get("doc_id"))
