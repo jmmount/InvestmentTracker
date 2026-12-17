@@ -10,6 +10,8 @@ import { API_BASE } from '../config.js'
 const CONSULT_URL = `${API_BASE}/api/consult`
 const DOC_URL = `${API_BASE}/api/consult-document`
 const LIST_URL = `${API_BASE}/api/consultations`
+const PORTFOLIO_URL = `${API_BASE}/api/portfolio`
+const WATCHLIST_URL = `${API_BASE}/api/watchlist`
 const SUGGESTIONS = [
   'How concentrated is my portfolio by sector?',
   'Which holdings are below their DCF value, and what does that mean?',
@@ -30,6 +32,8 @@ export default function Consultation() {
   const [consultationId, setConsultationId] = useState(null)
   const [title, setTitle] = useState('')
   const [companies, setCompanies] = useState([])
+  const [tickers, setTickers] = useState([]) // holdings + watchlist, for the focus picker
+  const [focusTicker, setFocusTicker] = useState('')
   const logRef = useRef(null)
   const fileRef = useRef(null)
 
@@ -47,6 +51,26 @@ export default function Consultation() {
   }
 
   useEffect(() => { loadSaved() }, [])
+
+  // Ticker picker options: holdings first, then watchlist names he
+  // does not already hold. Best-effort — chat works without it.
+  useEffect(() => {
+    async function loadTickers() {
+      const seen = new Map()
+      try {
+        const pf = await (await fetch(PORTFOLIO_URL)).json()
+        for (const x of pf.positions || []) seen.set(x.ticker, `${x.ticker} — held`)
+      } catch (err) { /* picker is optional */ }
+      try {
+        const wl = await (await fetch(WATCHLIST_URL)).json()
+        for (const x of wl.items || []) {
+          if (!seen.has(x.ticker)) seen.set(x.ticker, `${x.ticker} — watchlist`)
+        }
+      } catch (err) { /* picker is optional */ }
+      setTickers([...seen.entries()].map(([ticker, label]) => ({ ticker, label })))
+    }
+    loadTickers()
+  }, [])
 
   async function resume(id) {
     if (busy) return
@@ -137,7 +161,7 @@ export default function Consultation() {
       const res = await fetch(CONSULT_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action: 'consult', messages: history, doc_id: doc ? doc.doc_id : undefined, consultation_id: consultationId || undefined }),
+        body: JSON.stringify({ action: 'consult', messages: history, doc_id: doc ? doc.doc_id : undefined, consultation_id: consultationId || undefined, focus_ticker: focusTicker || undefined }),
       })
       const data = await res.json()
       if (data.ok) {
@@ -258,6 +282,25 @@ export default function Consultation() {
           <button type="button" className="chip" onClick={() => setDoc(null)}>Remove</button>
         </p>
       )}
+      <div className="ticker-picker">
+        <label htmlFor="focus-ticker">Frame question around:</label>
+        <select
+          id="focus-ticker"
+          value={focusTicker}
+          onChange={(e) => setFocusTicker(e.target.value)}
+          disabled={busy}
+        >
+          <option value="">Whole portfolio</option>
+          {tickers.map((t) => (
+            <option key={t.ticker} value={t.ticker}>{t.label}</option>
+          ))}
+        </select>
+        {focusTicker && (
+          <button type="button" className="chip" onClick={() => setFocusTicker('')}>
+            {focusTicker} × clear
+          </button>
+        )}
+      </div>
       <form
         className="chat-form"
         onSubmit={(e) => { e.preventDefault(); send(input) }}
@@ -266,7 +309,7 @@ export default function Consultation() {
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder="Ask Warren about your portfolio…"
+          placeholder={focusTicker ? `Ask Warren about ${focusTicker}…` : 'Ask Warren about your portfolio…'}
           disabled={busy}
         />
         <button type="submit" className="submit" disabled={busy || !input.trim()}>
