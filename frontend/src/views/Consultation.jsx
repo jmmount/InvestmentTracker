@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { API_BASE } from '../config.js'
 
-// Consultation view: chat with a Gemini model about the portfolio.
+// Consultation view: chat with Warren, the app's value-investing
+// analyst (a Gemini model behind the backend), about the portfolio.
 // The browser talks ONLY to the local backend (POST /api/consult); the
 // backend holds the Gemini API key in its environment and calls the
 // model server-side, grounding the conversation in the live portfolio
@@ -11,7 +12,8 @@ const DOC_URL = `${API_BASE}/api/consult-document`
 const LIST_URL = `${API_BASE}/api/consultations`
 const SUGGESTIONS = [
   'How concentrated is my portfolio by sector?',
-  'Which holdings are below their Graham number, and what does that mean?',
+  'Which holdings are below their DCF value, and what does that mean?',
+  'Where is my biggest concentration risk right now?',
   'Walk me through my biggest winners and losers.',
   'What are the main risks in this portfolio?',
 ]
@@ -163,14 +165,13 @@ export default function Consultation() {
 
   return (
     <section className="card">
-      <h2>Consultation</h2>
+      <h2>Warren</h2>
       <p className="hint">
-        Discuss the portfolio and watchlist with the model — it sees the same
-        live numbers as the Portfolio and Watchlist views. Attach a document
-        (10-K, earnings release, article) and it will analyze it as a
-        financial analyst. Attached documents are also saved to the
-        Investment Documents folder in Google Drive. Educational
-        discussion, not financial advice.
+        Discuss the portfolio and watchlist with Warren — he sees the same
+        live numbers as the Portfolio and Watchlist views, DCF values
+        included. Attach a document (8-K, 10-K, earnings release, article)
+        and he will read it like a filing. Attached documents are also
+        saved to the Investment Documents folder in Google Drive.
       </p>
       <div className="field">
         <input
@@ -240,6 +241,14 @@ export default function Consultation() {
           )}
         </div>
       )}
+      {(messages.length > 0 || doc) && (
+        <div className="chips">
+          <button type="button" className="chip" disabled={busy}
+            onClick={() => send('Give me the full treatment.')}>
+            Give me the full treatment
+          </button>
+        </div>
+      )}
       {notice && <p className="notice">{notice}</p>}
       {doc && (
         <p className="hint">
@@ -257,7 +266,7 @@ export default function Consultation() {
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder="Ask about your portfolio…"
+          placeholder="Ask Warren about your portfolio…"
           disabled={busy}
         />
         <button type="submit" className="submit" disabled={busy || !input.trim()}>
@@ -274,6 +283,7 @@ export default function Consultation() {
           onChange={(e) => attach(e.target.files && e.target.files[0])}
         />
       </form>
+      <p className="hint">Educational discussion, not financial advice.</p>
     </section>
   )
 }

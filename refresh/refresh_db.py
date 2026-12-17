@@ -5,8 +5,8 @@ Replaces snapshot.py + populate_market_data.py + update_app_data.py for
 the Investment Tracker now that investments.db is the system of record.
 
   - Lots come from investments.db (never the sheet, never touched here).
-  - Prices, Graham numbers and company names come from yfinance via the
-    market_data package (prices / graham / names — same functions that
+  - Prices, DCF values and company names come from yfinance via the
+    market_data package (prices / dcf / names — same functions that
     used to populate the workbook's MarketData tab).
   - Writes market_data, portfolio_totals and portfolio_snapshots for the
     prices' actual trading date, plus latest.json, the dated snapshot
@@ -39,7 +39,7 @@ from zoneinfo import ZoneInfo
 # (see requirements.txt), never from a machine-specific path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from market_data.graham import get_graham_number  # noqa: E402
+from market_data.dcf import get_dcf_value  # noqa: E402
 from market_data.names import get_company_name    # noqa: E402
 from market_data.prices import get_price_snapshot  # noqa: E402
 from charts import build_charts                   # noqa: E402
@@ -177,7 +177,7 @@ def fetch_market(tickers):
     market = {}
     for t in tickers:
         p = get_price_snapshot(t)
-        g = get_graham_number(t)
+        g = get_dcf_value(t)
         n = get_company_name(t)
         market[t] = {"name": n.get("name") or t,
                      "price": p["price"], "prev_close": p["prev_close"],
@@ -185,7 +185,7 @@ def fetch_market(tickers):
                      "day_change_pct": p["day_change_pct"],
                      "week_change_pct": p["week_change_pct"],
                      "close_date": p["close_date"],
-                     "graham": g["graham"], "graham_note": g["graham_note"]}
+                     "dcf": g["dcf"], "dcf_note": g["dcf_note"]}
     return market
 
 
@@ -239,8 +239,8 @@ def main():
         if m["price"] and m.get("week_close"):
             week_chg = round(100 * (m["price"] - m["week_close"])
                              / m["week_close"], 2)
-        below_graham = bool(m["graham"] and m["price"]
-                            and m["price"] < m["graham"])
+        below_dcf = bool(m["dcf"] and m["price"]
+                            and m["price"] < m["dcf"])
         positions.append({
             "ticker": t, "name": m.get("name", t), "sector": h["sector"],
             "shares": round(h["shares"], 3), "cost": round(h["cost"], 2),
@@ -251,8 +251,13 @@ def main():
             "realized_gain": round(h.get("realized_gain", 0.0), 2),
             "dividend_reinvested": round(h["div_reinvested"], 2),
             "gain_pct": round(100 * gain / h["cost"], 2) if h["cost"] else 0.0,
-            "graham": m["graham"], "graham_note": m["graham_note"],
-            "below_graham": below_graham,
+            "dcf": m["dcf"], "dcf_note": m["dcf_note"],
+            "below_dcf": below_dcf,
+            # Backward-compatible aliases: the morning briefing
+            # (outside this repo) reads graham/below_graham from
+            # latest.json; the values are the DCF ones now.
+            "graham": m["dcf"], "graham_note": m["dcf_note"],
+            "below_graham": below_dcf,
         })
         total_value += value
         total_cost += h["cost"]
@@ -279,7 +284,7 @@ def main():
         "sectors": {k: round(v, 2) for k, v in
                     sorted(sectors.items(), key=lambda kv: -kv[1])},
         "buy_candidates": [p["ticker"] for p in positions
-                           if p["below_graham"]],
+                           if p["below_dcf"]],
         "positions": positions,
         "totals_source": "live: investments.db lots x latest market closes",
         "sheet_total_value": None,
@@ -315,7 +320,7 @@ def main():
                 (p["ticker"], p.get("name"), p.get("price"),
                  p.get("prev_close"), p.get("day_change_pct"),
                  p.get("week_close"), p.get("week_change_pct"),
-                 p.get("graham"), p.get("graham_note"),
+                 p.get("dcf"), p.get("dcf_note"),
                  price_date, updated_at))
             if p.get("price"):
                 db.execute(
@@ -330,8 +335,8 @@ def main():
                  p.get("day_change_pct"), p.get("week_close"),
                  p.get("week_change_pct"), p.get("value"), p.get("gain"),
                  p.get("gain_pct"), p.get("dividend_reinvested"),
-                 p.get("graham"), p.get("graham_note"),
-                 1 if p.get("below_graham") else 0))
+                 p.get("dcf"), p.get("dcf_note"),
+                 1 if p.get("below_dcf") else 0))
         db.execute(
             "INSERT OR REPLACE INTO portfolio_totals VALUES (?,?,?,?,?,?)",
             (price_date, snapshot["total_value"], snapshot["total_cost"],
@@ -350,7 +355,7 @@ def main():
 
     # Watchlist companion: refresh the price-feed rows for watched
     # tickers that are NOT holdings, so their cards get a sector chip,
-    # a Graham number and the price header (price, day change from
+    # a DCF value and the price header (price, day change from
     # market_data; 6M/1Y changes from price_history, backfilled two
     # years once per ticker). Guarded — a failure here never breaks
     # the holdings refresh above, and a DB without the watchlist
@@ -387,7 +392,7 @@ def main():
                         (t, m.get("name"), m.get("price"),
                          m.get("prev_close"), m.get("day_change_pct"),
                          m.get("week_close"), m.get("week_change_pct"),
-                         m.get("graham"), m.get("graham_note"),
+                         m.get("dcf"), m.get("dcf_note"),
                          price_date, updated_at))
                     db.execute(
                         "INSERT OR REPLACE INTO tickers VALUES (?,?,?,?)",

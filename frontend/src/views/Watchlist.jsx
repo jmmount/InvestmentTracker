@@ -5,7 +5,7 @@ import { MiniBars, MiniLine } from '../components/charts.jsx'
 
 // Watchlist view: tickers Jason adds by symbol, one accordion card
 // each — collapsed it shows ticker, company name and sector; tap the
-// header to expand the price, the Graham number, a Price history
+// header to expand the price, the DCF value, a Price history
 // section (day / 3-month / 6-month / 1-year changes plus a 1-year
 // price line from the tracker's price feed), a Dividends section
 // (15-year annual totals and trailing yield from Yahoo Finance),
@@ -19,7 +19,7 @@ import { MiniBars, MiniLine } from '../components/charts.jsx'
 // dropdown at the top of the page explains the sixteen headline
 // metrics (name, formula, narrative — the first five in Jason's
 // wording, the rest drafted the same way and approved by him). Fundamentals come from
-// SEC EDGAR; price, changes and the Graham number come from the
+// SEC EDGAR; price, changes and the DCF value come from the
 // tracker's own price feed — the citation at the bottom of this view
 // says exactly that, and each card links to its company's own EDGAR
 // facts URL. The data-quality notes EDGAR returns are stored in the
@@ -275,10 +275,10 @@ function WatchlistCard({ item, onDelete, onRefresh, busy, dragging, onGripDown, 
             )}
           </p>
           <p className="holding-foot">
-            {item.graham != null ? (
-              <>Graham number: <strong>${item.graham.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></>
+            {item.dcf != null ? (
+              <>DCF value: <strong>${item.dcf.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></>
             ) : (
-              <span className="muted">{item.graham_note || 'No Graham number yet.'}</span>
+              <span className="muted">{item.dcf_note || 'No DCF value yet.'}</span>
             )}
           </p>
           <PriceHistorySection item={item} />
@@ -525,7 +525,7 @@ export default function Watchlist() {
 
   // Adding a ticker kicks a full data refresh on the backend; poll
   // its status and reload the cards when it lands, so the new card's
-  // price, Graham number and dividends appear without a manual
+  // price, DCF value and dividends appear without a manual
   // refresh. Also picks up a refresh already running on page load
   // (the 4:30 runs, or an add from another device).
   function stopPolling() {
@@ -678,7 +678,7 @@ export default function Watchlist() {
       {formError && <p className="error">{formError}</p>}
       {refreshing && (
         <p className="muted" role="status">
-          Refreshing prices, Graham numbers and dividends…
+          Refreshing prices, DCF values and dividends…
         </p>
       )}
       {loading && <p className="muted">Loading the watchlist…</p>}
@@ -702,7 +702,7 @@ export default function Watchlist() {
           {sectorGroups(items).map(({ sector, items: group }) => {
             const open = openSectors.has(sector)
             const below = group.filter((i) =>
-              i.price != null && i.graham != null && i.price < i.graham).length
+              i.price != null && i.dcf != null && i.price < i.dcf).length
             return (
               <section key={sector} className="sector-group">
                 <button
@@ -720,7 +720,7 @@ export default function Watchlist() {
                     <span className="sector-name">{sector}</span>
                     <span className="sector-meta">
                       {group.length} {group.length === 1 ? 'company' : 'companies'}
-                      {below > 0 && ` · ${below} below Graham`}
+                      {below > 0 && ` · ${below} below DCF`}
                     </span>
                     {!open && (
                       <span className="sector-tickers">
@@ -758,10 +758,13 @@ export default function Watchlist() {
         Source: SEC EDGAR — the fundamentals on each card are
         computed from the company’s filings at{' '}
         <code>data.sec.gov/api/xbrl/companyfacts/CIK##########.json</code>{' '}
-        (each card links to that company’s own facts URL). The Graham
-        number comes from the Investment Tracker price feed (yfinance),
-        not EDGAR. Dividend history and the price-history line come
-        from that price feed too.
+        (each card links to that company’s own facts URL). The DCF
+        value is computed by the tracker from the price feed
+        (yfinance): trailing free cash flow grown at trailing revenue
+        growth (clamped 0–15%, fading to 3% over 10 years), discounted
+        at 10%, plus cash minus debt, per share — N/A for funds,
+        financials, and non-positive free cash flow. Dividend history
+        and the price-history line come from that price feed too.
       </p>
     </section>
   )
