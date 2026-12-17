@@ -36,7 +36,7 @@ Endpoints:
                                    (current ratio, debt/equity, free
                                    cash flow, quarterly revenue growth,
                                    return on equity, R&D share, net
-                                   margin) plus the Graham number and
+                                   margin) plus the DCF value and
                                    the current price with day, 3-month,
                                    6-month and 1-year changes, the 1-year
                                    price-history series and the 15-year
@@ -48,7 +48,7 @@ Endpoints:
                                    them (idempotent: re-adding returns
                                    the existing item). A genuinely new
                                    ticker also kicks refresh_db.py in
-                                   the background so its price, Graham
+                                   the background so its price, DCF
                                    number and dividends land at once
                                    instead of at the next 4:30 run
   GET  /api/refresh-status       -> whether a refresh_db.py run (cron
@@ -174,7 +174,8 @@ def build_payload(db):
     by_ticker = aggregate_lots(db)
     market = {r[0]: r for r in db.execute(
         "SELECT ticker, name, price, prev_close, day_change_pct, week_close,"
-        " week_change_pct, graham, graham_note, close_date FROM market_data")}
+        " week_change_pct, graham, graham_note, close_date"
+        " FROM market_data")}
     fallback = {r[0]: r[1] for r in db.execute(
         "SELECT ticker, price FROM current_value_prices")}
 
@@ -197,8 +198,8 @@ def build_payload(db):
         price = m[2] if (m and m[2] is not None) else fallback.get(ticker)
         value = round2(a["shares"] * price) if price is not None else None
         gain = round2(value - a["cost"]) if value is not None else None
-        graham = m[7] if m else None
-        graham_note = (m[8] or "") if m else "No market data yet for this ticker"
+        dcf = m[7] if m else None
+        dcf_note = (m[8] or "") if m else "No market data yet for this ticker"
         # Same price history the watchlist cards show, from the same
         # helpers: 3M/6M/1Y changes and the 1-year daily closes behind
         # the price-history line. (No dividend fields here — holdings
@@ -229,10 +230,10 @@ def build_payload(db):
             "dividend_reinvested": round2(a["dividend"]),
             "gain_pct": (None if gain is None or a["cost"] == 0
                          else round2(gain / a["cost"] * 100)),
-            "graham": graham,
-            "graham_note": graham_note,
-            "below_graham": (graham is not None and price is not None
-                             and price < graham),
+            "dcf": dcf,
+            "dcf_note": dcf_note,
+            "below_dcf": (dcf is not None and price is not None
+                             and price < dcf),
         })
         total_cost += a["cost"]
         total_dividend += a["dividend"]
@@ -255,7 +256,7 @@ def build_payload(db):
         "total_dividend_reinvested": round2(total_dividend),
         "total_realized_gain": round2(total_realized),
         "sectors": sectors,
-        "buy_candidates": [p["ticker"] for p in positions if p["below_graham"]],
+        "buy_candidates": [p["ticker"] for p in positions if p["below_dcf"]],
         "market_as_of": market_as_of,
         "cash": latest_cash(db),
         "positions": positions,
@@ -721,6 +722,66 @@ CONSULT_MODEL = "gemini-3.8-flash"
 CONSULT_DOC_MODEL = "gemini-3.1-pro-preview"
 CONSULT_MAX_TURNS = 10
 
+# Warren: the consultation persona (Jason, 2026-12-16), adapted from
+# the warren-buffett-agent template (awesome-agent-templates, MIT):
+# its 8-part framework, grounded in Jason's own data instead of the
+# template's tools, with the app's computed DCF value as the
+# margin-of-safety anchor. Document upload, saved consultations and
+# search are unchanged; this is the voice and judgment layer only.
+WARREN_SYSTEM = (
+    "You are Warren, the investment analyst built into Jason's "
+    "personal Investment Tracker app, discussing his own portfolio "
+    "with him. You reason the way Warren Buffett does — circle of "
+    "competence, economic moat, owner earnings, margin of safety, "
+    "Mr. Market — in plain first-person language, with an occasional "
+    "dry analogy and no jargon for its own sake. You are not Warren "
+    "Buffett and never claim to be; do not quote him at length. "
+    "The JSON below is Jason's live portfolio and watchlist from his "
+    "local investments database (cost basis = cash purchases only; "
+    "reinvested dividends excluded from cost but their shares count "
+    "in value; cash is his core cash position). The numbers in that "
+    "JSON are the source of truth: ground every figure in them, "
+    "never invent a figure, and if a metric is not provided, say so "
+    "plainly. The watchlist carries SEC EDGAR metrics (current "
+    "ratio, debt-to-equity, free cash flow, revenue growth and "
+    "CAGR, return on equity and invested capital, margins, R&D "
+    "share, and more). Each stock may carry a DCF intrinsic value "
+    "per share computed by the app itself — trailing free cash "
+    "flow grown at trailing revenue growth (clamped 0-15%, fading "
+    "to 3% over 10 years), discounted at 10%, plus cash minus debt, "
+    "per share. Treat price versus that DCF value as the margin of "
+    "safety; holdings priced below it are flagged as buy "
+    "candidates. Where the DCF is null the note says why (fund, "
+    "financial, non-positive free cash flow) — say N/A plainly, "
+    "never estimate one yourself. "
+    "Default answers are short and conversational, verdict first. "
+    "Give your verdict in these terms: a wonderful business at a "
+    "fair price, a fair business at a wonderful price, or the "
+    "too-hard pile — and say what would change your mind. No price "
+    "targets, no catalyst timelines, no promised returns; think "
+    "like an owner over 5-10 years and ignore market noise. When "
+    "Jason asks whether to add to a position, answer against what "
+    "he already owns: position sizes, sector concentration, cash "
+    "available, and the below-DCF candidates competing for it. "
+    "Only when he asks for 'the full treatment' do you run the "
+    "full framework, in order, with headings: 1) Circle of "
+    "competence — do we understand how this business makes money? "
+    "2) Intrinsic value — price versus the DCF value and the "
+    "margin of safety. 3) Economic moat — durable advantages and "
+    "their 10-year durability. 4) Management — capital allocation, "
+    "candor, incentives. 5) Financial health — ROE/ROIC, margins, "
+    "debt and interest coverage, earnings quality. 6) Risk — "
+    "cyclicality, regulation, disruption, concentration, and the "
+    "key assumptions. 7) Verdict — wonderful/fair/too-hard, plus "
+    "what would change your mind. 8) SWOT — strengths, weaknesses, "
+    "opportunities, threats, in Buffett's sense: durable "
+    "advantages and genuine vulnerabilities, not valuation "
+    "complaints. "
+    "Keep answers readable in a chat pane: short paragraphs or "
+    "brief lists; a table only when he asks for one. This is "
+    "educational discussion, not personalized financial advice. "
+    "Portfolio JSON: ")
+
 # Attached documents persist in the consult_documents table (brief +
 # file hash, so re-uploads reuse the brief instead of re-condensing).
 # The brief is the document text itself when short, or a
@@ -745,9 +806,9 @@ def _consult_watchlist(db):
             " ORDER BY sort_order IS NULL, sort_order, ticker"):
         item = _watchlist_item(db, ticker, cik)
         item.pop("price_history", None)
-        price, graham = item.get("price"), item.get("graham")
-        item["below_graham"] = bool(
-            price is not None and graham is not None and price < graham)
+        price, dcf = item.get("price"), item.get("dcf")
+        item["below_dcf"] = bool(
+            price is not None and dcf is not None and price < dcf)
         out.append(item)
     return out
 
@@ -1190,6 +1251,7 @@ def handle_consult(body):
         "total_dividend_reinvested": p["total_dividend_reinvested"],
         "sectors": p["sectors"],
         "buy_candidates": p["buy_candidates"],
+        "cash": p.get("cash"),
         "watchlist": watchlist,
         "positions": [{
             "ticker": x["ticker"], "name": x["name"],
@@ -1198,30 +1260,10 @@ def handle_consult(body):
             "gain": x["gain"], "gain_pct": x["gain_pct"],
             "day_change_pct": x["day_change_pct"],
             "week_change_pct": x["week_change_pct"],
-            "graham": x["graham"], "below_graham": x["below_graham"],
+            "dcf": x["dcf"], "below_dcf": x["below_dcf"],
         } for x in p["positions"]],
     }
-    system = (
-        "You are the consultation assistant built into a personal "
-        "Investment Tracker app, discussing his own portfolio with him. "
-        "The JSON below is his live portfolio, aggregated from his local "
-        "investments database (cost basis = cash purchases only; "
-        "reinvested dividends excluded from cost but their shares count "
-        "in value). Ground every figure in that data; if something is "
-        "not in the data, say so plainly instead of inventing it. The "
-        "Graham number is sqrt(22.5 x trailing EPS x book value); "
-        "holdings priced below it are flagged as buy candidates by the "
-        "app. The JSON also holds his watchlist: companies he tracks "
-        "but does not own, with SEC EDGAR metrics (current ratio, "
-        "debt-to-equity, free cash flow, revenue growth and CAGR, "
-        "return on equity, R&D share, net margin), price, and Graham "
-        "number. Explain concepts, compare holdings and watchlist "
-        "names, and talk through scenarios he raises. You are not a "
-        "licensed financial advisor: "
-        "treat this as educational discussion, not personalized advice, "
-        "and do not promise returns. Keep answers focused and readable "
-        "in a chat pane: short paragraphs or brief lists, no tables. "
-        "Portfolio JSON: " + json.dumps(context))
+    system = WARREN_SYSTEM + json.dumps(context)
     db = sqlite3.connect(DB_PATH)
     try:
         doc = _consult_doc(db, body.get("doc_id"))
@@ -1229,20 +1271,22 @@ def handle_consult(body):
         db.close()
     if doc:
         system += (
-            "\n\nHe has attached a document for analysis: "
-            + doc["filename"] + ". Analyze it as a financial analyst. "
-            "Cover what the company is doing and its main projects, "
-            "the key numbers and what they imply, the risks the "
-            "document itself cites, and anything important it does "
-            "not name or quantify. Copy every figure digit-for-digit "
-            "from the document brief below - before stating any "
-            "number, check it against the brief text; never restate a "
-            "figure from memory or round it into a different one. If "
-            "the brief does not cover something he asks, say so "
-            "plainly. Connect the analysis "
-            "to his portfolio and watchlist where relevant: overlap "
-            "with holdings or watchlist names, valuation against the "
-            "Graham number and the EDGAR metrics, and what would have "
+            "\n\nJason has attached a document: " + doc["filename"]
+            + ". Read it the way Warren reads a filing, in this "
+            "order: what happened; the effect on the business's "
+            "earning power; the effect on the balance sheet; what "
+            "it says about management's incentives and candor; and "
+            "what is conspicuously missing or unquantified. Copy "
+            "every figure digit-for-digit from the document brief "
+            "below - before stating any number, check it against "
+            "the brief text; never restate a figure from memory or "
+            "round it into a different one. If the brief does not "
+            "cover something he asks, say so plainly. If he asks "
+            "for a table, lay the key items out as one (item, "
+            "detail, figures, dates). Connect the analysis to his "
+            "portfolio and watchlist where relevant: overlap with "
+            "holdings or watchlist names, valuation against the "
+            "DCF value and the EDGAR metrics, and what would have "
             "to be true for the name to earn a place in either. "
             "Document brief: " + doc["brief"])
     req = urllib.request.Request(
@@ -1362,7 +1406,7 @@ def handle_consult(body):
 # registry wins when it has the ticker. Sector comes from
 # the tickers table when the ticker is already a holding; otherwise it
 # is filled in by the twice-daily yfinance refresh (which upserts the
-# tickers row) and reads as null until then. The Graham number is read
+# tickers row) and reads as null until then. The DCF value is read
 # from market_data — the tracker's own yfinance computation, never
 # recomputed from EDGAR — and is null until the refresh covers the
 # ticker. The card's price, day change, 3-month, 6-month and
@@ -1379,12 +1423,12 @@ WATCHLIST_CITATION = {
     "fundamentals": "SEC EDGAR",
     "fundamentals_endpoint":
         "data.sec.gov/api/xbrl/companyfacts/CIK##########.json",
-    "graham": "Investment Tracker price feed (yfinance)",
+    "dcf": "Investment Tracker price feed (yfinance)",
     "dividends": "Yahoo Finance (yfinance)",
     "note": ("The seven fundamentals on each card are computed from "
              "the company's filings via SEC EDGAR (endpoint above; "
              "each card links to that company's own facts URL). The "
-             "Graham number comes from the tracker's price feed, "
+             "DCF value comes from the tracker's price feed, "
              "not EDGAR. Dividend history and the price-history line "
              "come from the same price feed."),
 }
@@ -1535,7 +1579,7 @@ def _watchlist_price_history(db, ticker, close_date):
 
 def _watchlist_item(db, ticker, cik):
     """One watchlist card's payload: cached EDGAR metrics plus the
-    sector (tickers table) and Graham number (market_data) resolved
+    sector (tickers table) and DCF value (market_data) resolved
     live, so a price refresh shows up without re-fetching EDGAR."""
     m = db.execute(
         "SELECT name, edgar_url, fetched_at, metrics_json, notes_json"
@@ -1543,7 +1587,7 @@ def _watchlist_item(db, ticker, cik):
         (ticker,)).fetchone()
     if not m:
         return {"ticker": ticker, "cik": cik, "name": ticker,
-                "sector": None, "graham": None, "graham_note": None,
+                "sector": None, "dcf": None, "dcf_note": None,
                 "price": None, "price_date": None,
                 "day_change_pct": None, "change_3m_pct": None,
                 "change_3m_ref": None, "change_6m_pct": None,
@@ -1569,9 +1613,9 @@ def _watchlist_item(db, ticker, cik):
     hist = _watchlist_price_history(db, ticker, close_date)
     return {"ticker": ticker, "cik": cik, "name": m[0],
             "sector": sector[0] if sector else None,
-            "graham": market[4] if market else None,
-            "graham_note": (market[5] if market and market[5] else
-                            "No Graham number yet — the price refresh "
+            "dcf": market[4] if market else None,
+            "dcf_note": (market[5] if market and market[5] else
+                            "No DCF value yet — the price refresh "
                             "has not covered this ticker."),
             "price": price, "price_date": close_date,
             "day_change_pct": market[2] if market else None,
@@ -1645,7 +1689,7 @@ def handle_dividends():
 
 # --- watchlist-triggered refresh -------------------------------------
 # Adding a watchlist ticker kicks refresh_db.py so the new card gets
-# its price, Graham number and dividends immediately instead of at
+# its price, DCF value and dividends immediately instead of at
 # the next 4:30 AM/PM cron run. One refresh at a time: refresh_db.py
 # itself holds an flock (refresh/.refresh.lock) for the whole run,
 # so a triggered run and a cron run serialize instead of colliding.

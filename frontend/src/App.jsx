@@ -27,7 +27,7 @@ export default function App() {
           Upload statement
         </button>
         <button type="button" className={view === 'consult' ? 'tab active' : 'tab'} onClick={() => setView('consult')}>
-          Consultation
+          Warren
         </button>
       </nav>
       {view === 'portfolio' && pf.loading && (

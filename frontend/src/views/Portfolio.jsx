@@ -52,12 +52,12 @@ function HoldingCard({ p, isBuyCandidate }) {
         ) : null}
       </dl>
       <p className="holding-foot">
-        {p.graham != null ? (
-          <>Graham number: <strong>{money(p.graham)}</strong></>
+        {p.dcf != null ? (
+          <>DCF value: <strong>{money(p.dcf)}</strong></>
         ) : (
-          <span className="muted">{p.graham_note}</span>
+          <span className="muted">{p.dcf_note}</span>
         )}
-        {isBuyCandidate && <span className="badge">Below Graham · buy candidate</span>}
+        {isBuyCandidate && <span className="badge">Below DCF · buy candidate</span>}
       </p>
       <PriceHistorySection item={p} />
     </article>
@@ -190,9 +190,9 @@ export default function Portfolio({ data: d, loading }) {
         lots table by the backend. Cost basis: {d.cost_basis}{' '}
         Reinvested dividends excluded from cost: {money(d.total_dividend_reinvested)}.
         {d.market_as_of ? (
-          <> Prices, Graham numbers and day/week moves come from yfinance (close of {d.market_as_of}). Price history comes from the same price feed.</>
+          <> Prices, DCF values and day/week moves come from yfinance (close of {d.market_as_of}). Price history comes from the same price feed.</>
         ) : (
-          <> Prices and Graham numbers update with the next refresh.</>
+          <> Prices and DCF values update with the next refresh.</>
         )}
       </p>
     </section>

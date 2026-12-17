@@ -229,7 +229,7 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e3e9ee; w
 .watchlist-icon-actions .danger { border-color: #b3261e; color: #b3261e; background: #fff; }
 /* Watchlist cards are accordions: collapsed they show ticker, company
    name and sector only; tap the header to expand the price, changes,
-   Graham number, metrics and EDGAR link. The company name truncates
+   DCF value, metrics and EDGAR link. The company name truncates
    with an ellipsis so it can never run into anything. The sector is
    a small muted label under the name, not a pill. Refresh / delete
    live in the expanded detail only. */
@@ -251,7 +251,7 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e3e9ee; w
 .watchlist-toggle-main .holding-name { margin: 0; min-height: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .watchlist-sector { font-size: 0.78rem; color: #5a6a78; }
 /* Sector accordions: a full-width header per sector (name, company
-   count, below-Graham count, ticker preview while collapsed); the
+   count, below-DCF count, ticker preview while collapsed); the
    sector's cards render in the usual grid underneath when open. */
 .sector-group { margin-bottom: 14px; }
 .sector-head {

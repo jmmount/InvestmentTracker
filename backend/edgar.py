@@ -53,7 +53,7 @@ Corrected reference values (end-keyed, reproduced by the module):
   net margin FY2017 11.4% -> FY2025 32.8%; R&D FY2013 12.9% ->
   FY2025 15.2%.
 EDGAR has no prices and no dividend history by period; this module
-never pretends otherwise. Prices and Graham numbers come from the
+never pretends otherwise. Prices and DCF values come from the
 tracker's own market_data (yfinance refresh), never from EDGAR.
 """
 import json
