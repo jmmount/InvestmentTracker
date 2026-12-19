@@ -61,11 +61,30 @@ ET = ZoneInfo("America/New_York")
 # Jason's settled $4,956.29 (CurrentValue pivot, 2026-11-12).
 COST_ADJUSTMENT = 0.12
 COST_BASIS = ("cash purchases only; reinvested dividends excluded "
-              "(Jason, 2026-11-12)")
+              "(Jason, 2026-11-12); total value includes the SPAXX "
+              "cash balance and the cost base includes it too, so "
+              "gain dollars are holdings-only (Jason, 2026-12-19)")
 
 
 def round2(v):
     return math.floor(v * 100 + 0.5) / 100
+
+
+def latest_cash(db):
+    """Newest recorded core cash position, or None (mirrors
+    backend/server.py). The cash_positions table only exists after
+    the first statement confirm that records one, so a missing table
+    is a normal None, not an error."""
+    try:
+        row = db.execute(
+            "SELECT statement_period, balance, as_of FROM cash_positions"
+            " ORDER BY statement_period DESC LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return None
+    if not row:
+        return None
+    return {"balance": round2(row[1]), "statement_period": row[0],
+            "as_of": row[2]}
 
 
 def _year_ago(price_date):
@@ -262,8 +281,18 @@ def main():
         total_value += value
         total_cost += h["cost"]
 
-    total_cost = round(total_cost + COST_ADJUSTMENT, 2)
-    total_gain = round(total_value - total_cost, 2)
+    holdings_value = round(total_value, 2)
+    holdings_cost = round(total_cost + COST_ADJUSTMENT, 2)
+    # Jason, 2026-12-19: the portfolio total includes the SPAXX cash
+    # balance. Gain dollars stay holdings-only (cash is not a gain);
+    # the cost base gains the cash balance so gain % is on total
+    # capital and total_value - total_cost == total_gain still holds.
+    # No recorded balance (or a zero one) = holdings-only, as before.
+    cash = latest_cash(db)
+    cash_balance = cash["balance"] if cash and cash["balance"] > 0 else 0.0
+    total_value = round(holdings_value + cash_balance, 2)
+    total_cost = round(holdings_cost + cash_balance, 2)
+    total_gain = round(holdings_value - holdings_cost, 2)
     sectors = defaultdict(float)
     for p in positions:
         sectors[p["sector"] or "Unknown"] += p["value"]
@@ -272,8 +301,13 @@ def main():
     run_date = now.date().isoformat()  # ET date, not the VM clock
     snapshot = {
         "as_of": run_date,
-        "total_value": round(total_value, 2),
+        "total_value": total_value,
+        "holdings_value": holdings_value,
+        "cash_balance": round(cash_balance, 2),
+        "cash_as_of": cash["as_of"] if cash_balance else None,
+        "cash": cash,
         "total_cost": total_cost,
+        "holdings_cost": holdings_cost,
         "total_gain": total_gain,
         "total_gain_pct": round(100 * total_gain / total_cost, 2)
         if total_cost else 0.0,

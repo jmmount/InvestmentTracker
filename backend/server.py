@@ -107,7 +107,9 @@ REFRESH_LOG = REFRESH_DIR / "refresh.log"
 REFRESH_LOCK_FILE = REFRESH_DIR / ".refresh.lock"
 ET = ZoneInfo("America/New_York")
 COST_BASIS = ("cash purchases only; reinvested dividends excluded "
-              "(Jason, 2026-11-12)")
+              "(Jason, 2026-11-12); total value includes the SPAXX "
+              "cash balance and the cost base includes it too, so "
+              "gain dollars are holdings-only (Jason, 2026-12-19)")
 
 
 def _load_env():
@@ -242,13 +244,27 @@ def build_payload(db):
             sectors[a["sector"]] = round2(sectors.get(a["sector"], 0) + value)
 
     positions.sort(key=lambda p: -(p["value"] or 0))
-    total_cost = round2(total_cost + cost_adjustment(db))
-    total_gain = round2(total_value - total_cost)
+    holdings_value = round2(total_value)
+    holdings_cost = round2(total_cost + cost_adjustment(db))
+    # Jason, 2026-12-19: the portfolio total includes the SPAXX cash
+    # balance. Gain dollars stay holdings-only (cash is not a gain);
+    # the cost base gains the cash balance so gain % is on total
+    # capital and total_value - total_cost == total_gain still holds.
+    # No recorded balance (or a zero one) = holdings-only, as before.
+    cash = latest_cash(db)
+    cash_balance = cash["balance"] if cash and cash["balance"] > 0 else 0.0
+    total_value = round2(holdings_value + cash_balance)
+    total_cost = round2(holdings_cost + cash_balance)
+    total_gain = round2(holdings_value - holdings_cost)
     return {
         "as_of": datetime.now(ET).strftime("%Y-%m-%d"),
         "source": "sqlite-local",
-        "total_value": round2(total_value),
+        "total_value": total_value,
+        "holdings_value": holdings_value,
+        "cash_balance": round2(cash_balance),
+        "cash_as_of": cash["as_of"] if cash_balance else None,
         "total_cost": total_cost,
+        "holdings_cost": holdings_cost,
         "total_gain": total_gain,
         "total_gain_pct": (0 if total_cost == 0
                            else round2(total_gain / total_cost * 100)),
@@ -258,7 +274,7 @@ def build_payload(db):
         "sectors": sectors,
         "buy_candidates": [p["ticker"] for p in positions if p["below_dcf"]],
         "market_as_of": market_as_of,
-        "cash": latest_cash(db),
+        "cash": cash,
         "positions": positions,
         "history": [{"date": r[0], "value": r[1], "cost": round2(r[2])} for r in db.execute(
             "SELECT snapshot_date, total_value, total_cost FROM portfolio_totals"
@@ -270,8 +286,8 @@ def latest_cash(db):
     """Newest recorded core cash position, or None. Defensive: the
     cash_positions table only exists after the first statement confirm
     that records one, so a missing table is a normal None, not an
-    error. Cash is reported as its own line; total_value stays
-    holdings-only and never includes it."""
+    error. Cash is reported as its own breakdown line and is also
+    included in total_value (Jason, 2026-12-19)."""
     try:
         row = db.execute(
             "SELECT statement_period, balance, as_of FROM cash_positions"
@@ -739,7 +755,10 @@ WARREN_SYSTEM = (
     "The JSON below is Jason's live portfolio and watchlist from his "
     "local investments database (cost basis = cash purchases only; "
     "reinvested dividends excluded from cost but their shares count "
-    "in value; cash is his core cash position). The numbers in that "
+    "in value; cash is his core cash position, included in "
+    "total_value and in the total_cost base, with holdings_value / "
+    "holdings_cost / cash_balance broken out — do not add cash to "
+    "the total a second time). The numbers in that "
     "JSON are the source of truth: ground every figure in them, "
     "never invent a figure, and if a metric is not provided, say so "
     "plainly. The watchlist carries SEC EDGAR metrics (current "
@@ -1244,7 +1263,11 @@ def handle_consult(body):
         "as_of": p["as_of"],
         "market_as_of": p["market_as_of"],
         "total_value": p["total_value"],
+        "holdings_value": p["holdings_value"],
+        "cash_balance": p["cash_balance"],
+        "cash_as_of": p["cash_as_of"],
         "total_cost": p["total_cost"],
+        "holdings_cost": p["holdings_cost"],
         "total_gain": p["total_gain"],
         "total_gain_pct": p["total_gain_pct"],
         "cost_basis": p["cost_basis"],
