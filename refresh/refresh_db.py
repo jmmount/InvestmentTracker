@@ -301,6 +301,7 @@ def main():
     run_date = now.date().isoformat()  # ET date, not the VM clock
     snapshot = {
         "as_of": run_date,
+        "refreshed_at": now.strftime("%Y-%m-%d %H:%M %Z"),
         "total_value": total_value,
         "holdings_value": holdings_value,
         "cash_balance": round(cash_balance, 2),

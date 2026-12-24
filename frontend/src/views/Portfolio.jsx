@@ -6,6 +6,22 @@ import { PriceHistorySection } from '../components/history.jsx'
 const money = (v, digits = 2) =>
   `$${v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`
 const signedPct = (v) => `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(2)}%`
+// '2026-12-23 16:30 EST' (sync_meta last_refreshed_at) ->
+// 'Dec 23, 2026, 4:30 PM ET'. Falls back to the market close date
+// when no refresh timestamp is recorded yet.
+const lastUpdated = (d) => {
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+  const fmtDate = (y, m, day) => `${months[parseInt(m, 10) - 1]} ${parseInt(day, 10)}, ${y}`
+  const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})/.exec(d.last_refreshed_at || '')
+  if (m) {
+    const h = parseInt(m[4], 10)
+    const hour = h % 12 || 12
+    return `${fmtDate(m[1], m[2], m[3])}, ${hour}:${m[5]} ${h >= 12 ? 'PM' : 'AM'} ET`
+  }
+  const date = d.market_as_of || d.as_of
+  const dm = /^(\d{4})-(\d{2})-(\d{2})/.exec(date || '')
+  return dm ? fmtDate(dm[1], dm[2], dm[3]) : null
+}
 const monthName = (period) => {
   if (!period) return ''
   const [y, m] = period.split('-')
@@ -121,8 +137,10 @@ export default function Portfolio({ data: d, loading }) {
   // the donut total is d.total_value as-is — never add cash again.
   const cash = d.cash && d.cash.balance > 0 ? d.cash.balance : 0
   const allocation = cash ? { ...d.sectors, Cash: cash } : d.sectors
+  const updated = lastUpdated(d)
   return (
     <section>
+      {updated && <p className="muted">Last updated {updated}</p>}
       <div className="stats">
         <div className="stat">
           <span className="stat-label">Total value</span>

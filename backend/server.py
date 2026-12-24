@@ -171,6 +171,19 @@ def cost_adjustment(db):
     return 0.0
 
 
+def last_refreshed_at(db):
+    """When the last full refresh completed, as recorded by
+    refresh_db.py in sync_meta ('YYYY-MM-DD HH:MM EST/EDT').
+    None before the first refresh records one."""
+    try:
+        row = db.execute(
+            "SELECT value FROM sync_meta WHERE key='last_refreshed_at'"
+        ).fetchone()
+        return row[0] if row else None
+    except sqlite3.Error:
+        return None
+
+
 def build_payload(db):
     """The doGet payload, computed from the DB (Code.gs buildPayload_)."""
     by_ticker = aggregate_lots(db)
@@ -274,6 +287,7 @@ def build_payload(db):
         "sectors": sectors,
         "buy_candidates": [p["ticker"] for p in positions if p["below_dcf"]],
         "market_as_of": market_as_of,
+        "last_refreshed_at": last_refreshed_at(db),
         "cash": cash,
         "positions": positions,
         "history": [{"date": r[0], "value": r[1], "cost": round2(r[2])} for r in db.execute(
