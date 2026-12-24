@@ -184,6 +184,23 @@ def last_refreshed_at(db):
         return None
 
 
+def benchmark_closes(db):
+    """Daily S&P 500 (^GSPC) closes for the gain/loss-by-period
+    benchmark bars (Jason, 2026-12-23), from the first portfolio
+    snapshot (minus a week, so the first period has a start close)
+    onward. The refresh keeps ^GSPC in price_history like any other
+    ticker. [] before the first refresh that records it — the chart
+    then shows portfolio bars alone, never a guessed benchmark."""
+    try:
+        return [{"date": r[0], "close": r[1]} for r in db.execute(
+            "SELECT date, close FROM price_history WHERE ticker='^GSPC'"
+            " AND date >= date((SELECT MIN(snapshot_date)"
+            "                   FROM portfolio_totals), '-7 days')"
+            " ORDER BY date")]
+    except sqlite3.Error:
+        return []
+
+
 def build_payload(db):
     """The doGet payload, computed from the DB (Code.gs buildPayload_)."""
     by_ticker = aggregate_lots(db)
@@ -293,6 +310,7 @@ def build_payload(db):
         "history": [{"date": r[0], "value": r[1], "cost": round2(r[2])} for r in db.execute(
             "SELECT snapshot_date, total_value, total_cost FROM portfolio_totals"
             " ORDER BY snapshot_date")],
+        "benchmark_closes": benchmark_closes(db),
     }
 
 

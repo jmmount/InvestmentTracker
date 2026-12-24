@@ -94,8 +94,10 @@ def _year_ago(price_date):
     return f"{y:04d}-{m:02d}-{min(d, monthrange(y, m)[1]):02d}"
 
 
-def _backfill_price_history(db, yf, ticker, price_date):
-    """One-time 2y daily backfill of price_history for a ticker.
+def _backfill_price_history(db, yf, ticker, price_date, period="2y"):
+    """One-time daily backfill of price_history for a ticker (2y;
+    the S&P 500 benchmark asks for 5y so it reaches back past the
+    first portfolio snapshot, 2024-03-05).
 
     Retries until the last year holds real daily history (at least
     100 rows — the sheet-era weekly rows only reach ~53, and a lone
@@ -116,7 +118,7 @@ def _backfill_price_history(db, yf, ticker, price_date):
     if recent >= 100 and weekends == 0:
         return
     try:
-        hist = yf.download(ticker, period="2y", progress=False,
+        hist = yf.download(ticker, period=period, progress=False,
                            auto_adjust=False)
         closes = hist["Close"]
         if hasattr(closes, "columns"):
@@ -138,6 +140,31 @@ def _backfill_price_history(db, yf, ticker, price_date):
                     rows)
     except Exception as e:
         print(f"price backfill skipped for {ticker}: {e}", file=sys.stderr)
+
+
+def _refresh_benchmark(db, yf, price_date):
+    """Keep S&P 500 (^GSPC) closes in price_history for the
+    gain/loss-by-period benchmark bars (Jason, 2026-12-23): a
+    one-time 5y backfill, then the latest closes each run. Price
+    return only — ^GSPC carries no dividends. Never raises: a
+    failure leaves the benchmark to the next run and the chart
+    shows portfolio bars alone meanwhile."""
+    _backfill_price_history(db, yf, "^GSPC", price_date, period="5y")
+    try:
+        hist = yf.download("^GSPC", period="5d", progress=False,
+                           auto_adjust=False)
+        closes = hist["Close"]
+        if hasattr(closes, "columns"):
+            closes = closes["^GSPC"]
+        rows = [("^GSPC", str(dt.date()), round(float(v), 4))
+                for dt, v in closes.dropna().items()]
+        if rows:
+            with db:
+                db.executemany(
+                    "INSERT OR REPLACE INTO price_history VALUES (?,?,?)",
+                    rows)
+    except Exception as e:
+        print(f"benchmark refresh skipped: {e}", file=sys.stderr)
 
 
 def _refresh_watchlist_dividends(db, yf, tickers):
@@ -387,6 +414,9 @@ def main():
     for p in positions:
         if p.get("price"):
             _backfill_price_history(db, yf, p["ticker"], price_date)
+
+    # S&P 500 benchmark closes for the gain/loss-by-period bars.
+    _refresh_benchmark(db, yf, price_date)
 
     # Watchlist companion: refresh the price-feed rows for watched
     # tickers that are NOT holdings, so their cards get a sector chip,

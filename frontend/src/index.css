@@ -287,6 +287,15 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e3e9ee; w
 .watchlist-detail .holding-foot:last-child { margin-bottom: 0; }
 .mini-bar-pos { fill: #178a4c; }
 .mini-bar-neg { fill: #c0392b; }
+/* S&P 500 benchmark bars: lighter shades of the same green/red. */
+.mini-bar-bench-pos { fill: #7fc79b; }
+.mini-bar-bench-neg { fill: #e5988f; }
+.mini-bar-value-sm { font-size: 10px; }
+.chart-legend { display: flex; align-items: center; gap: 6px; margin: 8px 0 0; font-size: 0.85rem; color: #5a6a78; }
+.legend-swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin-left: 10px; }
+.legend-swatch:first-child { margin-left: 0; }
+.legend-portfolio { background: #178a4c; }
+.legend-benchmark { background: #7fc79b; }
 /* Price history is a tap-to-unfold row under the price: the four
    period changes stacked one per line, plus a 1-year price line.
    The row follows the metric-row unfold pattern (label + chevron). */
