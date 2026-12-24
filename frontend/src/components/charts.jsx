@@ -404,8 +404,7 @@ const benchmarkPct = (closes, startDate, endDate) => {
 
 export function MarginBars({ history, benchmark }) {
   const [granularity, setGranularity] = useState('quarterly')
-  const [tip, setTip] = useState(null)
-  const wrapRef = useRef(null)
+  const [selected, setSelected] = useState(null)
   if (!history || history.length < 2) {
     return <p className="muted">Not enough history yet — the bars build as daily totals accumulate.</p>
   }
@@ -414,111 +413,90 @@ export function MarginBars({ history, benchmark }) {
     benchPct: benchmarkPct(benchmark, p.startDate, p.endDate),
   }))
   const hasBenchmark = points.some((p) => p.benchPct != null)
-  // PADB is 44, not 24: a negative bar's % label sits below the bar, and
-  // with 24 it ran onto the quarter labels. 44 leaves a full line
-  // between the lowest % label and the Q labels.
-  const W = 640, H = 200, PADL = 8, PADR = 8, PADT = 28, PADB = 44
+  // Horizontal paired bars, one row per period, percentages in fixed
+  // columns on the right. The old vertical chart put a % label over
+  // each bar of the pair; with 12 quarters in a 640-wide viewBox
+  // scaled down to a phone, the labels shrank to ~5px and ran over
+  // the bars and each other. Fixed columns cannot overlap at any
+  // width, and the values stay full-size on mobile.
   const values = points.flatMap((p) => (p.benchPct != null ? [p.pct, p.benchPct] : [p.pct]))
-  const hi = Math.max(0, ...values), lo = Math.min(0, ...values)
-  const span = hi - lo || 1
-  const y = (v) => PADT + (1 - (v - lo) / span) * (H - PADT - PADB)
-  const zeroY = y(0)
-  const slot = (W - PADL - PADR) / points.length
-  // Paired bars when the benchmark has data: portfolio left, S&P 500
-  // right in a lighter shade of the same green/red. Without any
-  // benchmark data yet, the single centered bar as before.
-  const bw = hasBenchmark ? Math.min(30, slot * 0.27) : Math.min(64, slot * 0.55)
-  const pairGap = 3
+  const max = Math.max(...values.map((v) => Math.abs(v)), 1)
   const fmtDate = (d) =>
     new Date(`${d}T12:00:00`).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
   const fmtDateY = (d) =>
     new Date(`${d}T12:00:00`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
-  const place = (e) => {
-    const rect = wrapRef.current.getBoundingClientRect()
-    return { x: e.clientX - rect.left, y: e.clientY - rect.top, w: rect.width, h: rect.height }
-  }
-  const move = (e) => {
-    if (tip) setTip((t) => ({ ...t, ...place(e) }))
-  }
-  const show = (e, i) => setTip({ i, ...place(e) })
-  const tipPoint = tip ? points[tip.i] : null
   const last = points[points.length - 1]
+  const sel = points.find((p) => p.key === selected) || last
   // The first snapshot can sit above or below cost (day one closed
   // below it); that gap predates the first bar, so the bars alone do
   // not sum to the total gain. Say so under the chart, from the data.
   const dayOneGap = history[0].value - history[0].cost
+  const bar = (v, bench) => {
+    const w = (Math.abs(v) / max) * 50
+    const cls = `margin-fill ${bench ? 'bench ' : ''}${v >= 0 ? 'pos' : 'neg'}`
+    return (
+      <span className="margin-track">
+        <span className="gainbar-zero" />
+        <span className={cls}
+          style={v >= 0 ? { left: '50%', width: `${w}%` } : { right: '50%', width: `${w}%` }} />
+      </span>
+    )
+  }
   return (
     <div>
       <div className="tabs" role="group" aria-label="Margin period">
         <button
           type="button"
           className={granularity === 'quarterly' ? 'tab active' : 'tab'}
-          onClick={() => { setGranularity('quarterly'); setTip(null) }}
+          onClick={() => { setGranularity('quarterly'); setSelected(null) }}
         >Quarterly</button>
         <button
           type="button"
           className={granularity === 'annual' ? 'tab active' : 'tab'}
-          onClick={() => { setGranularity('annual'); setTip(null) }}
+          onClick={() => { setGranularity('annual'); setSelected(null) }}
         >Annual</button>
       </div>
-      {hasBenchmark && (
-        <p className="chart-legend">
-          <span className="legend-swatch legend-portfolio" /> Portfolio
-          <span className="legend-swatch legend-benchmark" /> S&amp;P 500
-        </p>
-      )}
-      <div className="chart-hover" ref={wrapRef} onMouseMove={move} onMouseLeave={() => setTip(null)}>
-        <svg viewBox={`0 0 ${W} ${H}`} className="history-chart" role="img" aria-label="Gain or loss within each period, portfolio vs S&P 500">
-          <line x1={PADL} y1={zeroY} x2={W - PADR} y2={zeroY} stroke="#b9c6bb" strokeWidth="1" />
-          {points.map((p, i) => {
-            const cx = PADL + slot * (i + 0.5)
-            const portX = hasBenchmark ? cx - bw - pairGap / 2 : cx - bw / 2
-            const top = Math.min(y(p.pct), zeroY)
-            const h = Math.abs(zeroY - y(p.pct))
-            const labelY = p.pct >= 0 ? top - 6 : top + h + 14
-            const benchTop = p.benchPct != null ? Math.min(y(p.benchPct), zeroY) : 0
-            const benchH = p.benchPct != null ? Math.abs(zeroY - y(p.benchPct)) : 0
-            const benchLabelY = p.benchPct != null && p.benchPct >= 0
-              ? benchTop - 6 : benchTop + benchH + 14
-            return (
-              <g key={p.key}>
-                <rect x={portX} y={top} width={bw} height={Math.max(h, 1.5)}
-                  className={p.pct >= 0 ? 'mini-bar-pos' : 'mini-bar-neg'}
-                  onMouseEnter={(e) => show(e, i)}
-                  onClick={(e) => show(e, i)} />
-                <text x={portX + bw / 2} y={labelY} textAnchor="middle"
-                  className={hasBenchmark ? 'mini-bar-value mini-bar-value-sm' : 'mini-bar-value'}>
-                  {signedPct1(p.pct)}
-                </text>
-                {p.benchPct != null && (
-                  <>
-                    <rect x={cx + pairGap / 2} y={benchTop} width={bw}
-                      height={Math.max(benchH, 1.5)}
-                      className={p.benchPct >= 0 ? 'mini-bar-bench-pos' : 'mini-bar-bench-neg'}
-                      onMouseEnter={(e) => show(e, i)}
-                      onClick={(e) => show(e, i)} />
-                    <text x={cx + pairGap / 2 + bw / 2} y={benchLabelY} textAnchor="middle"
-                      className="mini-bar-value mini-bar-value-sm">
-                      {signedPct1(p.benchPct)}
-                    </text>
-                  </>
-                )}
-                <text x={cx} y={H - 6} textAnchor="middle" className="axis-label">{p.label}</text>
-              </g>
-            )
-          })}
-        </svg>
-        {tipPoint && (
-          <div className="chart-tip" style={tipStyle(tip)}>
-            <strong>{tipPoint.longLabel}{tipPoint.partial ? ` (through ${fmtDate(tipPoint.endDate)})` : ''}</strong>
-            {' · '}{signedMoney0(tipPoint.gain)}
-            {' · '}<span className={tipPoint.pct >= 0 ? 'up' : 'down'}>{signedPct1(tipPoint.pct)}</span>
-            {tipPoint.benchPct != null && (
-              <>{' · '}S&amp;P 500 <span className={tipPoint.benchPct >= 0 ? 'up' : 'down'}>{signedPct1(tipPoint.benchPct)}</span></>
+      <div className={hasBenchmark ? 'margin-bars' : 'margin-bars no-bench'}>
+        <div className="margin-row margin-head" aria-hidden="true">
+          <span />
+          <span />
+          <span className="margin-value"><span className="legend-swatch legend-portfolio" /> You</span>
+          {hasBenchmark && (
+            <span className="margin-value"><span className="legend-swatch legend-benchmark" /> S&amp;P</span>
+          )}
+        </div>
+        {points.map((p) => (
+          <button
+            type="button"
+            key={p.key}
+            className={sel.key === p.key ? 'margin-row selected' : 'margin-row'}
+            onClick={() => setSelected(p.key)}
+            aria-label={`${p.longLabel}: portfolio ${signedPct1(p.pct)}${p.benchPct != null ? `, S&P 500 ${signedPct1(p.benchPct)}` : ''}`}
+          >
+            <span className="margin-period">{p.label}</span>
+            <span className="margin-tracks">
+              {bar(p.pct, false)}
+              {p.benchPct != null && bar(p.benchPct, true)}
+            </span>
+            <span className={p.pct >= 0 ? 'margin-value pos' : 'margin-value neg'}>
+              {signedPct1(p.pct)}
+            </span>
+            {hasBenchmark && (
+              <span className={p.benchPct == null ? 'margin-value' : p.benchPct >= 0 ? 'margin-value pos bench' : 'margin-value neg bench'}>
+                {p.benchPct != null ? signedPct1(p.benchPct) : '—'}
+              </span>
             )}
-          </div>
-        )}
+          </button>
+        ))}
       </div>
+      <p className="margin-detail">
+        <strong>{sel.longLabel}{sel.partial ? ` (through ${fmtDate(sel.endDate)})` : ''}</strong>
+        {' · '}{signedMoney0(sel.gain)}
+        {' · '}<span className={sel.pct >= 0 ? 'up' : 'down'}>{signedPct1(sel.pct)}</span>
+        {sel.benchPct != null && (
+          <>{' · '}S&amp;P 500 <span className={sel.benchPct >= 0 ? 'up' : 'down'}>{signedPct1(sel.benchPct)}</span></>
+        )}
+      </p>
       <p className="muted">
         Gain or loss earned within each {granularity === 'quarterly' ? 'quarter' : 'year'}, as a % of the cost at the
         period start (new money added during the period is excluded).
