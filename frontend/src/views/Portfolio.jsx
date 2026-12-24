@@ -191,7 +191,7 @@ export default function Portfolio({ data: d, loading }) {
 
       <div className="card history-card">
         <h2>Gain / loss by period</h2>
-        <MarginBars history={d.history} />
+        <MarginBars history={d.history} benchmark={d.benchmark_closes} />
       </div>
 
       <DividendsCard />

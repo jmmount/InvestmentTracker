@@ -370,6 +370,7 @@ const marginPeriods = (history, granularity) => {
       key: g.key,
       label: labelOf(end.date),
       longLabel: longOf(end.date),
+      startDate: start.date,
       endDate: end.date,
       partial: end.date < periodEnd(end.date),
       gain,
@@ -382,25 +383,52 @@ const signedMoney0 = (v) =>
   `${v >= 0 ? '+' : '−'}$${Math.abs(v).toLocaleString('en-US', { maximumFractionDigits: 0 })}`
 const signedPct1 = (v) => `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(1)}%`
 
-export function MarginBars({ history }) {
+// S&P 500 return over one period: last ^GSPC close on or before the
+// period's end snapshot vs the same for its start snapshot — the
+// same boundaries the portfolio bar uses. Null when the benchmark
+// history does not reach either boundary (never a guessed number).
+const benchmarkPct = (closes, startDate, endDate) => {
+  if (!closes || !closes.length) return null
+  const onOrBefore = (date) => {
+    let found = null
+    for (const c of closes) {
+      if (c.date > date) break
+      found = c.close
+    }
+    return found
+  }
+  const start = onOrBefore(startDate)
+  const end = onOrBefore(endDate)
+  return start && end ? (end / start - 1) * 100 : null
+}
+
+export function MarginBars({ history, benchmark }) {
   const [granularity, setGranularity] = useState('quarterly')
   const [tip, setTip] = useState(null)
   const wrapRef = useRef(null)
   if (!history || history.length < 2) {
     return <p className="muted">Not enough history yet — the bars build as daily totals accumulate.</p>
   }
-  const points = marginPeriods(history, granularity)
+  const points = marginPeriods(history, granularity).map((p) => ({
+    ...p,
+    benchPct: benchmarkPct(benchmark, p.startDate, p.endDate),
+  }))
+  const hasBenchmark = points.some((p) => p.benchPct != null)
   // PADB is 44, not 24: a negative bar's % label sits below the bar, and
   // with 24 it ran onto the quarter labels. 44 leaves a full line
   // between the lowest % label and the Q labels.
   const W = 640, H = 200, PADL = 8, PADR = 8, PADT = 28, PADB = 44
-  const values = points.map((p) => p.pct)
+  const values = points.flatMap((p) => (p.benchPct != null ? [p.pct, p.benchPct] : [p.pct]))
   const hi = Math.max(0, ...values), lo = Math.min(0, ...values)
   const span = hi - lo || 1
   const y = (v) => PADT + (1 - (v - lo) / span) * (H - PADT - PADB)
   const zeroY = y(0)
   const slot = (W - PADL - PADR) / points.length
-  const bw = Math.min(64, slot * 0.55)
+  // Paired bars when the benchmark has data: portfolio left, S&P 500
+  // right in a lighter shade of the same green/red. Without any
+  // benchmark data yet, the single centered bar as before.
+  const bw = hasBenchmark ? Math.min(30, slot * 0.27) : Math.min(64, slot * 0.55)
+  const pairGap = 3
   const fmtDate = (d) =>
     new Date(`${d}T12:00:00`).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
   const fmtDateY = (d) =>
@@ -433,23 +461,48 @@ export function MarginBars({ history }) {
           onClick={() => { setGranularity('annual'); setTip(null) }}
         >Annual</button>
       </div>
+      {hasBenchmark && (
+        <p className="chart-legend">
+          <span className="legend-swatch legend-portfolio" /> Portfolio
+          <span className="legend-swatch legend-benchmark" /> S&amp;P 500
+        </p>
+      )}
       <div className="chart-hover" ref={wrapRef} onMouseMove={move} onMouseLeave={() => setTip(null)}>
-        <svg viewBox={`0 0 ${W} ${H}`} className="history-chart" role="img" aria-label="Gain or loss within each period">
+        <svg viewBox={`0 0 ${W} ${H}`} className="history-chart" role="img" aria-label="Gain or loss within each period, portfolio vs S&P 500">
           <line x1={PADL} y1={zeroY} x2={W - PADR} y2={zeroY} stroke="#b9c6bb" strokeWidth="1" />
           {points.map((p, i) => {
             const cx = PADL + slot * (i + 0.5)
+            const portX = hasBenchmark ? cx - bw - pairGap / 2 : cx - bw / 2
             const top = Math.min(y(p.pct), zeroY)
             const h = Math.abs(zeroY - y(p.pct))
             const labelY = p.pct >= 0 ? top - 6 : top + h + 14
+            const benchTop = p.benchPct != null ? Math.min(y(p.benchPct), zeroY) : 0
+            const benchH = p.benchPct != null ? Math.abs(zeroY - y(p.benchPct)) : 0
+            const benchLabelY = p.benchPct != null && p.benchPct >= 0
+              ? benchTop - 6 : benchTop + benchH + 14
             return (
               <g key={p.key}>
-                <rect x={cx - bw / 2} y={top} width={bw} height={Math.max(h, 1.5)}
+                <rect x={portX} y={top} width={bw} height={Math.max(h, 1.5)}
                   className={p.pct >= 0 ? 'mini-bar-pos' : 'mini-bar-neg'}
                   onMouseEnter={(e) => show(e, i)}
                   onClick={(e) => show(e, i)} />
-                <text x={cx} y={labelY} textAnchor="middle" className="mini-bar-value">
+                <text x={portX + bw / 2} y={labelY} textAnchor="middle"
+                  className={hasBenchmark ? 'mini-bar-value mini-bar-value-sm' : 'mini-bar-value'}>
                   {signedPct1(p.pct)}
                 </text>
+                {p.benchPct != null && (
+                  <>
+                    <rect x={cx + pairGap / 2} y={benchTop} width={bw}
+                      height={Math.max(benchH, 1.5)}
+                      className={p.benchPct >= 0 ? 'mini-bar-bench-pos' : 'mini-bar-bench-neg'}
+                      onMouseEnter={(e) => show(e, i)}
+                      onClick={(e) => show(e, i)} />
+                    <text x={cx + pairGap / 2 + bw / 2} y={benchLabelY} textAnchor="middle"
+                      className="mini-bar-value mini-bar-value-sm">
+                      {signedPct1(p.benchPct)}
+                    </text>
+                  </>
+                )}
                 <text x={cx} y={H - 6} textAnchor="middle" className="axis-label">{p.label}</text>
               </g>
             )
@@ -460,12 +513,18 @@ export function MarginBars({ history }) {
             <strong>{tipPoint.longLabel}{tipPoint.partial ? ` (through ${fmtDate(tipPoint.endDate)})` : ''}</strong>
             {' · '}{signedMoney0(tipPoint.gain)}
             {' · '}<span className={tipPoint.pct >= 0 ? 'up' : 'down'}>{signedPct1(tipPoint.pct)}</span>
+            {tipPoint.benchPct != null && (
+              <>{' · '}S&amp;P 500 <span className={tipPoint.benchPct >= 0 ? 'up' : 'down'}>{signedPct1(tipPoint.benchPct)}</span></>
+            )}
           </div>
         )}
       </div>
       <p className="muted">
         Gain or loss earned within each {granularity === 'quarterly' ? 'quarter' : 'year'}, as a % of the cost at the
         period start (new money added during the period is excluded).
+        {hasBenchmark
+          ? <> The lighter bar is the S&amp;P 500 price return (^GSPC, dividends excluded) over the same period.</>
+          : <> An S&amp;P 500 comparison bar appears after the next data refresh.</>}
         {last.partial && (
           <> The current {granularity === 'quarterly' ? 'quarter' : 'year'} is in progress — through {fmtDate(last.endDate)}.</>
         )}
