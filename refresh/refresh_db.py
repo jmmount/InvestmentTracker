@@ -50,6 +50,7 @@ sys.path.insert(0, os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "backend"))
 import fidelity_pdf                              # noqa: E402
 import finance_agents                            # noqa: E402
+import scout                                     # noqa: E402
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = os.environ.get("REFRESH_BASE", _HERE)
@@ -542,6 +543,24 @@ def main():
             "ok": False, "checked_at": updated_at, "checks": [],
             "summary": f"steward error: {e}"[:200]}
         snapshot["reporter"] = finance_agents.reporter_facts(snapshot)
+    # --- Scout (finance agents Step 3) ---
+    # Deterministic detectors (DCF crossing, mover needing a cause,
+    # convergence change) + new-findings summary for the briefing.
+    # Guarded separately: a Scout failure surfaces in its summary
+    # and never breaks the refresh or the Steward result.
+    try:
+        snapshot["scout"] = scout.scout_summary(
+            db, snapshot, db_path=db_path)
+        finance_agents.log_agent_run(
+            db, "scout", "pass", input_ref=price_date,
+            output={"new_count": snapshot["scout"]["new_count"],
+                    "detectors": snapshot["scout"]["detectors"]})
+    except Exception as e:
+        print(f"scout skipped: {e}", file=sys.stderr)
+        snapshot["scout"] = {"agent": "scout", "new_count": 0,
+                             "new_findings": [], "detectors": None,
+                             "error": f"scout error: {e}"[:200]}
+    # --- end Scout ---
     db.close()
 
     os.makedirs(os.path.join(BASE, "snapshots"), exist_ok=True)
