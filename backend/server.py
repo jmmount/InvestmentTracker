@@ -67,6 +67,14 @@ Endpoints:
                                    recompute the stored metrics
   DELETE /api/watchlist?ticker=X -> remove the ticker and its cached
                                    metrics
+  GET  /api/scout/findings?status=new
+                                -> Scout finding cards (Step 3);
+                                   status new|briefed|dismissed|all
+  POST /api/scout/findings      -> { findings: [cards] } ingest with
+                                   dedupe + bar enforcement
+  POST /api/scout/findings/status
+                                -> { id, status } mark briefed /
+                                   dismissed / new
   POST /api/clerk/proposals      -> { kind, payload } — Clerk (finance
                                    agents Step 4) proposal + preview
                                    diff; writes nothing to portfolio
@@ -116,6 +124,7 @@ import fidelity_pdf
 import edgar
 import clerk
 import finance_agents
+import scout
 
 HERE = Path(__file__).parent
 DIST = HERE.parent / "frontend" / "dist"
@@ -2178,6 +2187,35 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
+        # --- Scout (finance agents Step 3) ---
+        if parsed.path in ("/api/scout/findings",
+                           "/api/scout/findings/status"):
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                return self._json(200, {"ok": False, "error": "bad_json"})
+            if not DB_PATH.exists():
+                return self._json(500, {
+                    "ok": False,
+                    "error": "investments.db not found"})
+            db = sqlite3.connect(DB_PATH)
+            try:
+                if parsed.path == "/api/scout/findings":
+                    result = scout.ingest_findings(
+                        db, body.get("findings") or [],
+                        db_path=str(DB_PATH))
+                    finance_agents.log_agent_run(
+                        db, "scout", "pass",
+                        output={k: len(result[k]) for k in
+                                ("accepted", "duplicates",
+                                 "rejected")})
+                    return self._json(200, {"ok": True, **result})
+                return self._json(200, scout.set_status(
+                    db, body.get("id"), body.get("status")))
+            finally:
+                db.close()
+        # --- end Scout ---
         if parsed.path == "/api/auditor":
             # Auditor (finance agents Step 2): verify structured
             # claims {ticker?, field, value, label?, as_of?} against
@@ -2365,6 +2403,21 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(404, {"ok": False,
                                         "error": "not_found"})
             return self._json(200, handle_clerk_get(pid))
+        # --- Scout (finance agents Step 3) ---
+        if parsed.path == "/api/scout/findings":
+            from urllib.parse import parse_qs
+            status = (parse_qs(parsed.query).get("status")
+                      or ["new"])[0]
+            if not DB_PATH.exists():
+                return self._json(500, {
+                    "ok": False,
+                    "error": "investments.db not found"})
+            db = sqlite3.connect(DB_PATH)
+            try:
+                return self._json(200, scout.list_findings(db, status))
+            finally:
+                db.close()
+        # --- end Scout ---
         if parsed.path == "/api/dividends":
             return self._json(200, handle_dividends())
         if parsed.path == "/api/portfolio":
