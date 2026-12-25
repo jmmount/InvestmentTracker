@@ -154,6 +154,14 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e3e9ee; w
 .holding-foot { margin: 0; font-size: 0.9rem; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .muted { color: #5a6a78; }
 .badge { background: #178a4c; color: #fff; border-radius: 999px; padding: 2px 9px; font-size: 0.75rem; font-weight: 700; }
+/* DCF convergence: line wraps inside the card, sparkline is its own
+   full-width row with no labels to overlap (phone-safe). */
+.convergence { margin-top: 6px; min-width: 0; }
+.convergence .holding-foot { overflow-wrap: anywhere; }
+.gap-sparkline { display: block; width: 100%; max-width: 240px; height: 28px; margin-top: 4px; }
+.gap-line { stroke: #14532d; stroke-width: 1.5; }
+.gap-zero { stroke: #b9c6bb; stroke-width: 1; stroke-dasharray: 3 3; }
+.gap-revision { stroke: #d97706; stroke-width: 1; opacity: 0.6; }
 
 .footnote { color: #5a6a78; font-size: 0.85rem; margin-top: 16px; }
 

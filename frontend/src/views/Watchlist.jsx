@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { API_BASE } from '../config.js'
 import { DividendsSection, PriceHistorySection } from '../components/history.jsx'
 import { MiniBars, MiniLine } from '../components/charts.jsx'
+import { ConvergenceLine } from '../components/convergence.jsx'
 
 // Watchlist view: tickers Jason adds by symbol, one accordion card
 // each — collapsed it shows ticker, company name and sector; tap the
@@ -133,6 +134,11 @@ const REFERENCE_CARDS = [
     name: 'Share Count Change (5-yr)',
     formula: 'Share Count Change (5-yr) = Shares Outstanding Latest Year / Shares Outstanding 5 Years Earlier − 1',
     narrative: 'This tracks whether the share count is shrinking or growing over five years — buybacks on one side, dilution on the other. You can find shares outstanding on the Yahoo Finance Statistics tab and in the Income Statement share counts. For growth potential, a shrinking count means each remaining share claims a bigger slice of the same business, quietly compounding per-share value. For financial health, steady dilution — especially from stock compensation — is a real cost transferred from owners to employees, and it can erase the benefit of earnings growth per share. Read it with free cash flow: buybacks funded by genuine FCF are discipline; buybacks funded by debt while the count still grows are theatre.',
+  },
+  {
+    name: 'DCF Gap & Convergence',
+    formula: 'Gap = Price / DCF − 1 · velocity = regression slope of ln(DCF / Price), pts/week',
+    narrative: 'How far the price sits from the DCF value, and whether that distance is closing or widening. Example: "Gap −38% · closing 0.8 pts/wk (60d, R² 0.62) · ETA ~48 wks naive". Gap −38% means price is 38% below DCF (e.g. $62 vs a $100 DCF); negative is below fair value, positive above, and −15% to +15% counts as approximately fairly priced because DCF error bars are wide. Closing 0.8 pts/wk means the gap is shrinking by 0.8 percentage points per week — the trend velocity from a regression over daily gap values; "widening" means moving away from DCF, and closing can come from price rising or from the DCF estimate being cut. (60d, R² 0.62) means measured over the last 60 trading days, with R² showing how much of the movement the trend explains — 0.62 is a fairly clean trend, below about 0.2 the velocity is mostly noise. ETA ~48 wks naive is gap divided by velocity if the trend continued unchanged; it will not, so use it comparatively, never as a predicted date, and it only shows when converging with R² at least 0.4. In one sentence: how cheap, which direction, how fast, how trustworthy, how long. N/A for BAC and funds, which have no DCF. History starts when the tracker began recording daily DCF values, so early on the card reads "collecting DCF history" instead of inventing a trend.',
   },
 ]
 
@@ -281,6 +287,7 @@ function WatchlistCard({ item, onDelete, onRefresh, busy, dragging, onGripDown, 
               <span className="muted">{item.dcf_note || 'No DCF value yet.'}</span>
             )}
           </p>
+          <ConvergenceLine item={item} />
           <PriceHistorySection item={item} />
           <DividendsSection item={item} />
           <div className="watchlist-metrics">
