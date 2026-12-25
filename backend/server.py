@@ -329,6 +329,9 @@ def build_payload(db):
         "refreshed_at": payload["last_refreshed_at"],
         "market_as_of": market_as_of,
     })
+    # Reporter (finance agents Step 2): verified fact set for the
+    # briefing/Friday list; degraded flag rides the Steward result.
+    payload["reporter"] = finance_agents.reporter_facts(payload)
     return payload
 
 
@@ -2111,6 +2114,32 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/api/auditor":
+            # Auditor (finance agents Step 2): verify structured
+            # claims {ticker?, field, value, label?, as_of?} against
+            # the Reporter fact set; run logged to agent_runs.
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                return self._json(200, {"ok": False, "error": "bad_json"})
+            if not DB_PATH.exists():
+                return self._json(500, {
+                    "ok": False,
+                    "error": "investments.db not found"})
+            db = sqlite3.connect(DB_PATH)
+            try:
+                facts = build_payload(db)["reporter"]
+                result = finance_agents.auditor_check(
+                    facts, body.get("claims") or [])
+                finance_agents.log_agent_run(
+                    db, "auditor",
+                    "pass" if result["ok"] else "blocked",
+                    input_ref=facts.get("close_date"),
+                    output=result["counts"])
+                return self._json(200, result)
+            finally:
+                db.close()
         if parsed.path == "/api/upload-statement":
             try:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -2227,6 +2256,17 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 payload = build_payload(db)
                 return self._json(200, payload["steward"])
+            finally:
+                db.close()
+        if parsed.path == "/api/reporter":
+            if not DB_PATH.exists():
+                return self._json(500, {
+                    "ok": False,
+                    "error": "investments.db not found"})
+            db = sqlite3.connect(DB_PATH)
+            try:
+                payload = build_payload(db)
+                return self._json(200, payload["reporter"])
             finally:
                 db.close()
         if parsed.path == "/api/dividends":

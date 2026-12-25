@@ -327,3 +327,269 @@ def steward_checks(db, snapshot, now=None):
         "summary": ("all checks pass" if ok
                     else "failed: " + ", ".join(failed)),
     }
+
+
+# --- Reporter --------------------------------------------------------------
+# Step 2 (Jason, 2026-12-25): one verified fact set for every surface
+# (briefing, Friday list, radio, PDF). Deterministic: it selects and
+# labels, never interprets. If the Steward failed, the fact set is
+# degraded and says so up front — stale numbers are never dressed as
+# fresh ones.
+
+FUND_TICKERS = ("FBNDX", "FCBFX", "FNILX", "FZILX")
+MOVER_THRESHOLD_PCT = 2.0
+FRIDAY_REASON_WEEK_PCT = -7.0
+
+
+def _dcf_of(p):
+    """DCF value, tolerating the backward-compatible graham alias
+    (which holds the DCF value since PR #32)."""
+    v = p.get("dcf")
+    return v if v is not None else p.get("graham")
+
+
+def _convergence_summary(p):
+    conv = p.get("convergence") or {}
+    if conv.get("status") != "ok" or not conv.get("primary"):
+        return {"status": conv.get("status", "na"),
+                "days": conv.get("days", 0),
+                "gap_pct": conv.get("gap_pct")}
+    prim = conv["primary"]
+    return {"status": "ok", "gap_pct": conv.get("gap_pct"),
+            "classification": prim.get("classification"),
+            "closing_pts_wk": prim.get("closing_pts_wk"),
+            "r2": prim.get("r2"), "window": prim.get("window"),
+            "eta_weeks": prim.get("eta_weeks")}
+
+
+def reporter_facts(snapshot, steward=None, now=None):
+    """Build the verified fact set from a snapshot (refresh latest.json
+    shape or /api/portfolio payload). `steward` defaults to the
+    snapshot's embedded steward result; a missing or failed Steward
+    degrades the fact set with the failing checks named."""
+    now = now or datetime.now(ET)
+    steward = steward if steward is not None else snapshot.get("steward")
+    positions = snapshot.get("positions") or []
+    close_date = snapshot.get("market_as_of")
+
+    if steward is None:
+        steward_ok, failed = False, ["steward_missing"]
+        summary = "no steward result in snapshot"
+    else:
+        steward_ok = bool(steward.get("ok"))
+        failed = [c["name"] for c in steward.get("checks", [])
+                  if not c.get("ok")]
+        if not steward_ok and not failed:
+            failed = ["steward_error"]
+        summary = steward.get("summary", "")
+    degraded = not steward_ok
+
+    movers = [{
+        "ticker": p["ticker"], "name": p.get("name", p["ticker"]),
+        "price": p.get("price"),
+        "day_change_pct": p.get("day_change_pct"),
+        "close_date": close_date,
+    } for p in positions
+        if p.get("day_change_pct") is not None
+        and abs(p["day_change_pct"]) > MOVER_THRESHOLD_PCT]
+    movers.sort(key=lambda m: -abs(m["day_change_pct"]))
+
+    buy_candidates = []
+    for p in positions:
+        dcf, price = _dcf_of(p), p.get("price")
+        if dcf and price and price < dcf:
+            buy_candidates.append({
+                "ticker": p["ticker"], "name": p.get("name", p["ticker"]),
+                "price": price, "dcf": dcf,
+                "gap_pct": round((price / dcf - 1) * 100, 2),
+                "close_date": close_date,
+                "convergence": _convergence_summary(p),
+            })
+    buy_candidates.sort(key=lambda b: b["gap_pct"])
+
+    friday_list = []
+    for p in positions:
+        if p["ticker"] in FUND_TICKERS:
+            continue  # stocks only; funds have no DCF (briefing rule)
+        dcf = _dcf_of(p)
+        week = p.get("week_change_pct")
+        friday_list.append({
+            "ticker": p["ticker"], "name": p.get("name", p["ticker"]),
+            "price": p.get("price"), "week_change_pct": week,
+            "dcf": dcf,
+            "dcf_label": (f"${dcf:,.2f}" if dcf else "DCF N/A"),
+            "needs_reason": bool(week is not None
+                                 and week < FRIDAY_REASON_WEEK_PCT),
+            "close_date": close_date,
+            "convergence": _convergence_summary(p),
+        })
+
+    return {
+        "agent": "reporter",
+        "generated_at": now.strftime("%Y-%m-%d %H:%M %Z"),
+        "as_of": snapshot.get("as_of"),
+        "close_date": close_date,
+        "refreshed_at": (snapshot.get("refreshed_at")
+                         or snapshot.get("last_refreshed_at")),
+        "degraded": degraded,
+        "steward": {"ok": steward_ok, "summary": summary,
+                    "failed_checks": failed},
+        "warning": (None if not degraded else
+                    "STALE/DEGRADED: steward checks failed ("
+                    + ", ".join(failed)
+                    + ") — label these numbers with their close date"
+                      " and the failure; do not present as fresh."),
+        "totals": {
+            "total_value": snapshot.get("total_value"),
+            "holdings_value": snapshot.get("holdings_value"),
+            "cash_balance": snapshot.get("cash_balance"),
+            "cash_as_of": snapshot.get("cash_as_of"),
+            "total_cost": snapshot.get("total_cost"),
+            "holdings_cost": snapshot.get("holdings_cost"),
+            "total_gain": snapshot.get("total_gain"),
+            "total_gain_pct": snapshot.get("total_gain_pct"),
+            "gain_basis": "gain $ holdings-only; total includes cash",
+            "close_date": close_date,
+        },
+        "movers": movers,
+        "buy_candidates": buy_candidates,
+        "friday_list": friday_list,
+        "positions": [{
+            "ticker": p["ticker"], "name": p.get("name", p["ticker"]),
+            "price": p.get("price"), "value": p.get("value"),
+            "day_change_pct": p.get("day_change_pct"),
+            "week_change_pct": p.get("week_change_pct"),
+            "dcf": _dcf_of(p), "dcf_note": p.get("dcf_note"),
+            "below_dcf": bool(_dcf_of(p) and p.get("price")
+                              and p["price"] < _dcf_of(p)),
+            "close_date": close_date,
+            "convergence": _convergence_summary(p),
+        } for p in positions],
+    }
+
+
+# --- Auditor ---------------------------------------------------------------
+# Step 2: deterministic numeric claim checker. Claims are structured
+# {ticker?, field, value, label?, as_of?}; each comes back verified /
+# corrected / blocked with the source value. Blocked means blocked —
+# a failed check is never softened into prose.
+
+# field -> (fact-set lookup, tolerance)
+_TOTAL_FIELDS = {
+    "total_value": 0.02, "holdings_value": 0.02, "cash_balance": 0.02,
+    "total_cost": 0.02, "holdings_cost": 0.02, "total_gain": 0.02,
+    "total_gain_pct": 0.05,
+}
+_POSITION_FIELDS = {
+    "price": 0.01, "value": 0.02, "day_change_pct": 0.05,
+    "week_change_pct": 0.05, "dcf": 0.01,
+}
+
+
+def _close_enough(claimed, actual, tol):
+    return (isinstance(claimed, (int, float))
+            and actual is not None and abs(claimed - actual) <= tol)
+
+
+def auditor_check(facts, claims):
+    """Verify structured claims against a Reporter fact set.
+    Returns {ok, results:[{claim, status, source_value, detail}]}.
+    ok is False if any claim is blocked."""
+    by_ticker = {p["ticker"]: p for p in facts.get("positions", [])}
+    totals = facts.get("totals", {})
+    results = []
+    for claim in claims or []:
+        field = claim.get("field")
+        ticker = claim.get("ticker")
+        value = claim.get("value")
+        label = (claim.get("label") or "").lower()
+        r = {"claim": claim, "status": "blocked",
+             "source_value": None, "detail": ""}
+
+        # DCF labelling: Graham is retired; a Graham-labelled anchor
+        # or a numeric DCF where the source says N/A is blocked.
+        if "graham" in label:
+            r["detail"] = ("labelled Graham — anchor is DCF since"
+                           " PR #32; never relabel")
+            results.append(r)
+            continue
+        if claim.get("as_of") and facts.get("close_date") \
+                and claim["as_of"] != facts["close_date"]:
+            r["detail"] = (f"as_of {claim['as_of']} != close date"
+                           f" {facts['close_date']}")
+            r["source_value"] = facts["close_date"]
+            results.append(r)
+            continue
+
+        if ticker:
+            pos = by_ticker.get(ticker)
+            if pos is None:
+                r["detail"] = f"unknown ticker {ticker}"
+                results.append(r)
+                continue
+            if field not in _POSITION_FIELDS:
+                r["detail"] = f"uncheckable position field {field!r}"
+                results.append(r)
+                continue
+            actual = pos.get(field)
+            r["source_value"] = actual
+            if field == "dcf" and actual is None:
+                r["detail"] = (f"{ticker} DCF is N/A"
+                               f" ({pos.get('dcf_note') or 'no DCF'})"
+                               " — numeric claim blocked")
+            elif _close_enough(value, actual, _POSITION_FIELDS[field]):
+                r["status"] = "verified"
+                r["detail"] = f"{ticker} {field} matches fact set"
+            elif actual is not None and isinstance(value, (int, float)):
+                r["status"] = "corrected"
+                r["detail"] = (f"{ticker} {field}: claimed {value},"
+                               f" source {actual}")
+            else:
+                r["detail"] = f"{ticker} {field}: no source value"
+            results.append(r)
+            continue
+
+        if field not in _TOTAL_FIELDS:
+            r["detail"] = f"uncheckable totals field {field!r}"
+            results.append(r)
+            continue
+        actual = totals.get(field)
+        r["source_value"] = actual
+        # Cash double-add is the known failure mode: total claimed as
+        # holdings + 2*cash (or gain including cash) gets named.
+        cash = totals.get("cash_balance") or 0
+        holdings = totals.get("holdings_value") or 0
+        if field == "total_value" and cash and isinstance(
+                value, (int, float)) \
+                and abs(value - (holdings + 2 * cash)) <= 0.02:
+            r["status"] = "corrected"
+            r["detail"] = ("total double-adds cash: holdings"
+                           f" ${holdings:,.2f} + 2 x cash"
+                           f" ${cash:,.2f}; source total {actual}")
+        elif _close_enough(value, actual, _TOTAL_FIELDS[field]):
+            r["status"] = "verified"
+            r["detail"] = f"{field} matches fact set"
+        elif actual is not None and isinstance(value, (int, float)):
+            r["status"] = "corrected"
+            r["detail"] = f"{field}: claimed {value}, source {actual}"
+        else:
+            r["detail"] = f"{field}: no source value"
+        results.append(r)
+
+    # Cash arithmetic on the fact set itself, claim or no claim.
+    cash = totals.get("cash_balance") or 0
+    holdings = totals.get("holdings_value")
+    total = totals.get("total_value")
+    arithmetic_ok = (holdings is None or total is None
+                     or abs(total - (holdings + cash)) <= 0.02)
+    blocked = [r for r in results if r["status"] == "blocked"]
+    return {
+        "agent": "auditor",
+        "ok": not blocked and arithmetic_ok,
+        "degraded_input": bool(facts.get("degraded")),
+        "cash_arithmetic_ok": arithmetic_ok,
+        "counts": {
+            s: sum(1 for r in results if r["status"] == s)
+            for s in ("verified", "corrected", "blocked")},
+        "results": results,
+    }

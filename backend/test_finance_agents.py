@@ -211,3 +211,136 @@ class TableTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def snapshot_fixture(steward_ok=True):
+    return {
+        "as_of": "2026-12-25", "market_as_of": "2026-12-24",
+        "refreshed_at": "2026-12-25 04:30 EST",
+        "total_value": 6675.87, "holdings_value": 6060.08,
+        "cash_balance": 615.79, "cash_as_of": "2026-11-30",
+        "total_cost": 5572.08, "holdings_cost": 4956.29,
+        "total_gain": 1103.79, "total_gain_pct": 19.81,
+        "steward": {"ok": steward_ok,
+                    "summary": "all checks pass" if steward_ok
+                    else "failed: refresh_fresh",
+                    "checks": [{"name": "refresh_fresh",
+                                "ok": steward_ok}]},
+        "positions": [
+            {"ticker": "NVO", "name": "Novo Nordisk", "price": 39.61,
+             "value": 3214.0, "day_change_pct": -2.5,
+             "week_change_pct": -8.0, "dcf": 134.58,
+             "dcf_note": None,
+             "convergence": {"status": "collecting", "days": 1,
+                             "gap_pct": -70.57}},
+            {"ticker": "BAC", "name": "Bank of America", "price": 47.45,
+             "value": 15870.0, "day_change_pct": 0.4,
+             "week_change_pct": 2.91, "dcf": None,
+             "dcf_note": "DCF N/A: financial",
+             "convergence": {"status": "na", "days": 0}},
+            {"ticker": "FBNDX", "name": "Fidelity Bond", "price": 10.0,
+             "value": 1000.0, "day_change_pct": 3.1,
+             "week_change_pct": 0.5, "dcf": None,
+             "dcf_note": "DCF N/A: fund",
+             "convergence": {"status": "na", "days": 0}},
+            {"ticker": "KO", "name": "Coca-Cola", "price": 94.07,
+             "value": 45108.0, "day_change_pct": 1.9,
+             "week_change_pct": 1.38, "dcf": 11.79,
+             "dcf_note": None,
+             "convergence": {"status": "collecting", "days": 1,
+                             "gap_pct": 698.0}},
+        ],
+    }
+
+
+class ReporterTests(unittest.TestCase):
+    def test_fact_set_selection(self):
+        f = fa.reporter_facts(snapshot_fixture())
+        self.assertFalse(f["degraded"])
+        self.assertIsNone(f["warning"])
+        self.assertEqual(f["close_date"], "2026-12-24")
+        self.assertEqual(f["totals"]["total_value"], 6675.87)
+        # Movers >2% only, sorted by magnitude; KO 1.9% excluded.
+        self.assertEqual([m["ticker"] for m in f["movers"]],
+                         ["FBNDX", "NVO"])
+        # Buy candidates price<DCF only (NVO yes, KO no, BAC N/A).
+        self.assertEqual([b["ticker"] for b in f["buy_candidates"]],
+                         ["NVO"])
+        # Friday list: stocks only, funds excluded, BAC DCF N/A,
+        # reason flag only below -7% week.
+        friday = {r["ticker"]: r for r in f["friday_list"]}
+        self.assertEqual(set(friday), {"NVO", "BAC", "KO"})
+        self.assertEqual(friday["BAC"]["dcf_label"], "DCF N/A")
+        self.assertTrue(friday["NVO"]["needs_reason"])
+        self.assertFalse(friday["KO"]["needs_reason"])
+
+    def test_steward_fail_degrades(self):
+        f = fa.reporter_facts(snapshot_fixture(steward_ok=False))
+        self.assertTrue(f["degraded"])
+        self.assertEqual(f["steward"]["failed_checks"],
+                         ["refresh_fresh"])
+        self.assertIn("refresh_fresh", f["warning"])
+        self.assertIn("STALE/DEGRADED", f["warning"])
+
+    def test_missing_steward_degrades(self):
+        snap = snapshot_fixture()
+        del snap["steward"]
+        f = fa.reporter_facts(snap)
+        self.assertTrue(f["degraded"])
+        self.assertEqual(f["steward"]["failed_checks"],
+                         ["steward_missing"])
+
+
+class AuditorTests(unittest.TestCase):
+    def setUp(self):
+        self.facts = fa.reporter_facts(snapshot_fixture())
+
+    def test_verified_claims(self):
+        r = fa.auditor_check(self.facts, [
+            {"field": "total_value", "value": 6675.87},
+            {"ticker": "NVO", "field": "price", "value": 39.61,
+             "as_of": "2026-12-24"},
+            {"ticker": "NVO", "field": "dcf", "value": 134.58,
+             "label": "DCF"},
+        ])
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["counts"]["verified"], 3)
+
+    def test_corrected_claim(self):
+        r = fa.auditor_check(self.facts, [
+            {"ticker": "KO", "field": "price", "value": 90.0}])
+        self.assertTrue(r["ok"])  # corrected, not blocked
+        res = r["results"][0]
+        self.assertEqual(res["status"], "corrected")
+        self.assertEqual(res["source_value"], 94.07)
+
+    def test_blocked_graham_label_and_na_dcf(self):
+        r = fa.auditor_check(self.facts, [
+            {"ticker": "NVO", "field": "dcf", "value": 134.58,
+             "label": "Graham number"},
+            {"ticker": "BAC", "field": "dcf", "value": 55.0,
+             "label": "DCF"},
+        ])
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["counts"]["blocked"], 2)
+
+    def test_blocked_wrong_close_date_and_unknown(self):
+        r = fa.auditor_check(self.facts, [
+            {"ticker": "NVO", "field": "price", "value": 39.61,
+             "as_of": "2026-12-25"},
+            {"ticker": "ZZZ", "field": "price", "value": 1.0},
+        ])
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["counts"]["blocked"], 2)
+        self.assertEqual(r["results"][0]["source_value"],
+                         "2026-12-24")
+
+    def test_cash_double_add_named(self):
+        r = fa.auditor_check(self.facts, [
+            {"field": "total_value",
+             "value": round(6060.08 + 2 * 615.79, 2)}])
+        res = r["results"][0]
+        self.assertEqual(res["status"], "corrected")
+        self.assertIn("double-adds cash", res["detail"])
+        self.assertEqual(res["source_value"], 6675.87)
+        self.assertTrue(r["cash_arithmetic_ok"])

@@ -524,11 +524,24 @@ def main():
             "pass" if snapshot["steward"]["ok"] else "fail",
             input_ref=price_date,
             output={"summary": snapshot["steward"]["summary"]})
+        # Reporter (Step 2): verified fact set embedded alongside the
+        # Steward result so the briefing gates on steward.ok /
+        # reporter.degraded and reads movers/buy candidates/Friday
+        # list from one place.
+        snapshot["reporter"] = finance_agents.reporter_facts(snapshot)
+        finance_agents.log_agent_run(
+            db, "reporter",
+            "degraded" if snapshot["reporter"]["degraded"] else "pass",
+            input_ref=price_date,
+            output={"movers": len(snapshot["reporter"]["movers"]),
+                    "buy_candidates": len(
+                        snapshot["reporter"]["buy_candidates"])})
     except Exception as e:
         print(f"finance agents skipped: {e}", file=sys.stderr)
         snapshot["steward"] = {
             "ok": False, "checked_at": updated_at, "checks": [],
             "summary": f"steward error: {e}"[:200]}
+        snapshot["reporter"] = finance_agents.reporter_facts(snapshot)
     db.close()
 
     os.makedirs(os.path.join(BASE, "snapshots"), exist_ok=True)
