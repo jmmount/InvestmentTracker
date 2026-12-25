@@ -67,6 +67,18 @@ Endpoints:
                                    recompute the stored metrics
   DELETE /api/watchlist?ticker=X -> remove the ticker and its cached
                                    metrics
+  POST /api/clerk/proposals      -> { kind, payload } — Clerk (finance
+                                   agents Step 4) proposal + preview
+                                   diff; writes nothing to portfolio
+                                   tables until confirmed
+  GET  /api/clerk/proposals      -> proposals (optional ?status=)
+  GET  /api/clerk/proposals/{id} -> one proposal with its preview
+  POST /api/clerk/proposals/{id}/apply
+                                 -> Jason's confirm: stale-preview
+                                   check, DB backup, one transaction,
+                                   read-back, Steward re-check
+  POST /api/clerk/proposals/{id}/reject
+                                 -> discard a pending proposal
 
 Uploaded statement PDFs are saved under backend/documents/ (named by
 statement period) and synced to the "Investment Documents" Drive
@@ -102,6 +114,7 @@ from zoneinfo import ZoneInfo
 
 import fidelity_pdf
 import edgar
+import clerk
 import finance_agents
 
 HERE = Path(__file__).parent
@@ -2087,6 +2100,57 @@ def handle_watchlist_delete(ticker):
         db.close()
 
 
+
+# --- Clerk routes (finance agents Step 4) -------------------------------
+# Delimited block: proposal CRUD + gated apply. All logic lives in
+# backend/clerk.py; these handlers only translate HTTP <-> clerk calls.
+
+def _clerk_call(fn):
+    if not DB_PATH.exists():
+        return {"ok": False, "error": "no_db",
+                "message": "investments.db not found on this server."}
+    try:
+        return {"ok": True, **fn()}
+    except clerk.ClerkError as e:
+        return {"ok": False, "error": e.code, "message": e.message}
+
+
+def handle_clerk_create(body):
+    return _clerk_call(lambda: {"proposal": clerk.create_proposal(
+        DB_PATH, body.get("kind"), body.get("payload"))})
+
+
+def handle_clerk_list(status):
+    return _clerk_call(lambda: {"proposals": clerk.list_proposals(
+        DB_PATH, status=status)})
+
+
+def handle_clerk_get(proposal_id):
+    def go():
+        p = clerk.get_proposal(DB_PATH, proposal_id)
+        if p is None:
+            raise clerk.ClerkError(
+                "not_found", f"No proposal #{proposal_id}.")
+        return {"proposal": p}
+    return _clerk_call(go)
+
+
+def handle_clerk_apply(proposal_id):
+    def steward():
+        db = sqlite3.connect(DB_PATH)
+        try:
+            return build_payload(db)["steward"]
+        finally:
+            db.close()
+    return _clerk_call(lambda: {"proposal": clerk.apply_proposal(
+        DB_PATH, proposal_id, steward_check=steward)})
+
+
+def handle_clerk_reject(proposal_id):
+    return _clerk_call(lambda: {"proposal": clerk.reject_proposal(
+        DB_PATH, proposal_id)})
+
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=str(DIST), **kw)
@@ -2220,6 +2284,27 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception:
                 return self._json(200, {"ok": False, "error": "bad_json"})
             return self._json(200, handle_watchlist_reorder(body))
+        if parsed.path == "/api/clerk/proposals":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                return self._json(200, {"ok": False, "error": "bad_json"})
+            return self._json(200, handle_clerk_create(body))
+        if parsed.path.startswith("/api/clerk/proposals/"):
+            tail = parsed.path[len("/api/clerk/proposals/"):]
+            try:
+                if tail.endswith("/apply"):
+                    pid = int(tail[:-len("/apply")])
+                    return self._json(200, handle_clerk_apply(pid))
+                if tail.endswith("/reject"):
+                    pid = int(tail[:-len("/reject")])
+                    return self._json(200, handle_clerk_reject(pid))
+            except ValueError:
+                return self._json(404, {"ok": False,
+                                        "error": "not_found"})
+            return self._json(404, {"ok": False,
+                                    "error": "unknown_action"})
         return self._json(404, {"ok": False, "error": "unknown_path"})
 
     def do_DELETE(self):
@@ -2269,6 +2354,17 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(200, payload["reporter"])
             finally:
                 db.close()
+        if parsed.path == "/api/clerk/proposals":
+            from urllib.parse import parse_qs
+            status = (parse_qs(parsed.query).get("status") or [None])[0]
+            return self._json(200, handle_clerk_list(status))
+        if parsed.path.startswith("/api/clerk/proposals/"):
+            try:
+                pid = int(parsed.path.rsplit("/", 1)[1])
+            except ValueError:
+                return self._json(404, {"ok": False,
+                                        "error": "not_found"})
+            return self._json(200, handle_clerk_get(pid))
         if parsed.path == "/api/dividends":
             return self._json(200, handle_dividends())
         if parsed.path == "/api/portfolio":
