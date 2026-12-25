@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { API_BASE } from '../config.js'
 import { DividendBars, DonutChart, GainBars, HistoryChart, MarginBars, sectorColor } from '../components/charts.jsx'
 import { PriceHistorySection } from '../components/history.jsx'
+import { ConvergenceLine } from '../components/convergence.jsx'
 
 const money = (v, digits = 2) =>
   `$${v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`
@@ -75,6 +76,7 @@ function HoldingCard({ p, isBuyCandidate }) {
         )}
         {isBuyCandidate && <span className="badge">Below DCF · buy candidate</span>}
       </p>
+      <ConvergenceLine item={p} />
       <PriceHistorySection item={p} />
     </article>
   )

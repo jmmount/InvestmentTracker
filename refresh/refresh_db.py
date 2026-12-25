@@ -49,6 +49,7 @@ from charts import build_charts                   # noqa: E402
 sys.path.insert(0, os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "backend"))
 import fidelity_pdf                              # noqa: E402
+import finance_agents                            # noqa: E402
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = os.environ.get("REFRESH_BASE", _HERE)
@@ -497,6 +498,37 @@ def main():
             _refresh_watchlist_dividends(db, yf, watched_all)
         except Exception as e:
             print(f"dividend history skipped: {e}", file=sys.stderr)
+    # Finance agents Steps 1 + 1b (Jason, 2026-12-25): record today's
+    # DCF values into dcf_history (holdings + watchlist, from the
+    # market_data rows just written; history starts at deploy, never
+    # backfilled), attach each position's convergence read, then run
+    # the Steward checks and log the run. Guarded: an agent failure
+    # must never break the refresh or lose latest.json — it surfaces
+    # as steward ok=False with the error named instead.
+    try:
+        rows = db.execute(
+            "SELECT ticker, close_date, graham, graham_note"
+            " FROM market_data WHERE graham IS NOT NULL"
+            " AND close_date=?", (price_date,)).fetchall()
+        finance_agents.record_dcf_history(db, rows, db_path=db_path)
+        for p in positions:
+            p["convergence"] = (
+                finance_agents.convergence_for_ticker(db, p["ticker"])
+                if p.get("dcf") is not None
+                else {"status": "na", "days": 0})
+        snapshot["market_as_of"] = price_date
+        snapshot["steward"] = finance_agents.steward_checks(
+            db, snapshot)
+        finance_agents.log_agent_run(
+            db, "steward",
+            "pass" if snapshot["steward"]["ok"] else "fail",
+            input_ref=price_date,
+            output={"summary": snapshot["steward"]["summary"]})
+    except Exception as e:
+        print(f"finance agents skipped: {e}", file=sys.stderr)
+        snapshot["steward"] = {
+            "ok": False, "checked_at": updated_at, "checks": [],
+            "summary": f"steward error: {e}"[:200]}
     db.close()
 
     os.makedirs(os.path.join(BASE, "snapshots"), exist_ok=True)

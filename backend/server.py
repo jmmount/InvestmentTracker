@@ -13,7 +13,12 @@ endpoint: total_cost carries the frozen +$0.12 adjustment on the Nov
 read from sync_meta; see cost_adjustment().
 
 Endpoints:
-  GET  /api/portfolio            -> the doGet payload (same shape)
+  GET  /api/portfolio            -> the doGet payload (same shape),
+                                   plus per-position DCF convergence
+                                   and the Steward check result
+  GET  /api/steward              -> Steward data checks (pass/fail
+                                   per check, offending tickers);
+                                   the briefing gates on ok
   GET  /api/dividends            -> reinvested dividends received,
                                    per ticker per calendar year of
                                    the lot date, with per-year and
@@ -97,6 +102,7 @@ from zoneinfo import ZoneInfo
 
 import fidelity_pdf
 import edgar
+import finance_agents
 
 HERE = Path(__file__).parent
 DIST = HERE.parent / "frontend" / "dist"
@@ -266,6 +272,10 @@ def build_payload(db):
             "dcf_note": dcf_note,
             "below_dcf": (dcf is not None and price is not None
                              and price < dcf),
+            "convergence": (finance_agents.convergence_for_ticker(
+                                db, ticker)
+                            if dcf is not None
+                            else {"status": "na", "days": 0}),
         })
         total_cost += a["cost"]
         total_dividend += a["dividend"]
@@ -286,7 +296,7 @@ def build_payload(db):
     total_value = round2(holdings_value + cash_balance)
     total_cost = round2(holdings_cost + cash_balance)
     total_gain = round2(holdings_value - holdings_cost)
-    return {
+    payload = {
         "as_of": datetime.now(ET).strftime("%Y-%m-%d"),
         "source": "sqlite-local",
         "total_value": total_value,
@@ -312,6 +322,14 @@ def build_payload(db):
             " ORDER BY snapshot_date")],
         "benchmark_closes": benchmark_closes(db),
     }
+    # Steward (finance agents Step 1): prove the numbers above are
+    # internally consistent; read-only, briefing gates on ok.
+    payload["steward"] = finance_agents.steward_checks(db, {
+        **payload,
+        "refreshed_at": payload["last_refreshed_at"],
+        "market_as_of": market_as_of,
+    })
+    return payload
 
 
 def latest_cash(db):
@@ -1678,6 +1696,7 @@ def _watchlist_item(db, ticker, cik):
                 "change_1y_ref": None,
                 "dividends": [], "dividend_yield_pct": None,
                 "price_history": [],
+                "convergence": {"status": "no_history", "days": 0},
                 "edgar_url": None, "fetched_at": None,
                 "metrics": {}, "notes": ["Metrics not computed yet."]}
     sector = db.execute(
@@ -1707,6 +1726,10 @@ def _watchlist_item(db, ticker, cik):
             "change_1y_pct": change_1y, "change_1y_ref": ref_1y,
             "dividends": annual, "dividend_yield_pct": yld,
             "price_history": hist,
+            "convergence": (finance_agents.convergence_for_ticker(
+                                db, ticker)
+                            if market and market[4] is not None
+                            else {"status": "na", "days": 0}),
             "edgar_url": m[1], "fetched_at": m[2],
             "metrics": json.loads(m[3]), "notes": json.loads(m[4])}
 
@@ -2195,6 +2218,17 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(200, handle_consultation_get(cid))
         if parsed.path == "/api/refresh-status":
             return self._json(200, handle_refresh_status())
+        if parsed.path == "/api/steward":
+            if not DB_PATH.exists():
+                return self._json(500, {
+                    "ok": False,
+                    "error": "investments.db not found"})
+            db = sqlite3.connect(DB_PATH)
+            try:
+                payload = build_payload(db)
+                return self._json(200, payload["steward"])
+            finally:
+                db.close()
         if parsed.path == "/api/dividends":
             return self._json(200, handle_dividends())
         if parsed.path == "/api/portfolio":
