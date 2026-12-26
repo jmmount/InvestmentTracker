@@ -221,6 +221,22 @@ def read_holdings(db):
     return holdings, realized_total
 
 
+def _store_dcf_inputs(db, ticker, market_row, as_of):
+    """Warren sensitivity inputs (backend/warren.py): the exact live
+    inputs behind the stored DCF. N/A tickers store nothing."""
+    inp = market_row.get("dcf_inputs")
+    if not inp:
+        return
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS dcf_inputs ("
+        "ticker TEXT PRIMARY KEY, fcf REAL, revenue_growth REAL,"
+        " cash REAL, debt REAL, shares REAL, as_of TEXT)")
+    db.execute(
+        "INSERT OR REPLACE INTO dcf_inputs VALUES (?,?,?,?,?,?,?)",
+        (ticker, inp.get("fcf"), inp.get("revenue_growth"),
+         inp.get("cash"), inp.get("debt"), inp.get("shares"), as_of))
+
+
 def fetch_market(tickers):
     market = {}
     for t in tickers:
@@ -233,7 +249,8 @@ def fetch_market(tickers):
                      "day_change_pct": p["day_change_pct"],
                      "week_change_pct": p["week_change_pct"],
                      "close_date": p["close_date"],
-                     "dcf": g["dcf"], "dcf_note": g["dcf_note"]}
+                     "dcf": g["dcf"], "dcf_note": g["dcf_note"],
+                     "dcf_inputs": g.get("dcf_inputs")}
     return market
 
 
@@ -386,6 +403,8 @@ def main():
                  p.get("week_close"), p.get("week_change_pct"),
                  p.get("dcf"), p.get("dcf_note"),
                  price_date, updated_at))
+            _store_dcf_inputs(db, p["ticker"],
+                              market[p["ticker"]], price_date)
             if p.get("price"):
                 db.execute(
                     "INSERT OR REPLACE INTO price_history VALUES "
@@ -461,6 +480,7 @@ def main():
                          m.get("week_close"), m.get("week_change_pct"),
                          m.get("dcf"), m.get("dcf_note"),
                          price_date, updated_at))
+                    _store_dcf_inputs(db, t, m, price_date)
                     db.execute(
                         "INSERT OR REPLACE INTO tickers VALUES (?,?,?,?)",
                         (t, m.get("name"), sector, is_fund))
