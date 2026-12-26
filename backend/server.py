@@ -75,6 +75,10 @@ Endpoints:
   POST /api/scout/findings/status
                                 -> { id, status } mark briefed /
                                    dismissed / new
+  POST /api/scout/findings/{id}/briefed   -> mark one briefed
+  POST /api/scout/findings/{id}/dismiss   -> mark one dismissed
+  POST /api/scout/findings/briefed        -> { ids: [...] } batch
+  POST /api/scout/findings/dismiss        -> { ids: [...] } batch
   POST /api/clerk/proposals      -> { kind, payload } — Clerk (finance
                                    agents Step 4) proposal + preview
                                    diff; writes nothing to portfolio
@@ -2187,9 +2191,19 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        # --- Scout (finance agents Step 3) ---
+        # --- Scout (finance agents Step 3; feed completion scout-feed) ---
+        # Ingest contract for the Muse-side search/EDGAR routine:
+        # POST /api/scout/findings {findings: [cards]} (batch, dedupe,
+        # bar enforced; mover_cause needs cause + http(s) source).
+        # Consumption: mark briefed/dismissed singly or in batch.
+        _scout_single = re.match(
+            r"^/api/scout/findings/(\d+)/(briefed|dismiss)$",
+            parsed.path)
         if parsed.path in ("/api/scout/findings",
-                           "/api/scout/findings/status"):
+                           "/api/scout/findings/status",
+                           "/api/scout/findings/briefed",
+                           "/api/scout/findings/dismiss") \
+                or _scout_single:
             try:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}")
@@ -2202,17 +2216,42 @@ class Handler(SimpleHTTPRequestHandler):
             db = sqlite3.connect(DB_PATH)
             try:
                 if parsed.path == "/api/scout/findings":
+                    if not isinstance(body.get("findings"), list):
+                        return self._json(200, {
+                            "ok": False, "error": "bad_request",
+                            "message": "findings must be a list of "
+                                       "cards"})
                     result = scout.ingest_findings(
-                        db, body.get("findings") or [],
-                        db_path=str(DB_PATH))
+                        db, body["findings"], db_path=str(DB_PATH))
                     finance_agents.log_agent_run(
                         db, "scout", "pass",
                         output={k: len(result[k]) for k in
                                 ("accepted", "duplicates",
                                  "rejected")})
                     return self._json(200, {"ok": True, **result})
-                return self._json(200, scout.set_status(
-                    db, body.get("id"), body.get("status")))
+                if _scout_single:
+                    status = ("briefed"
+                              if _scout_single.group(2) == "briefed"
+                              else "dismissed")
+                    result = scout.set_status(
+                        db, int(_scout_single.group(1)), status)
+                elif parsed.path in ("/api/scout/findings/briefed",
+                                     "/api/scout/findings/dismiss"):
+                    status = ("briefed"
+                              if parsed.path.endswith("/briefed")
+                              else "dismissed")
+                    result = scout.set_status_batch(
+                        db, body.get("ids"), status)
+                else:
+                    result = scout.set_status(
+                        db, body.get("id"), body.get("status"))
+                finance_agents.log_agent_run(
+                    db, "scout", "pass" if result.get("ok") else "fail",
+                    output={"path": parsed.path,
+                            "status": result.get("status")
+                            or (result.get("finding") or {})
+                            .get("status")})
+                return self._json(200, result)
             finally:
                 db.close()
         # --- end Scout ---

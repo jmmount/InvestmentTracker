@@ -18,6 +18,7 @@ mutates portfolio data — findings are its only write.
 Design: ~/workspace/investments/finance-agents-design-2026-12-25.md
 """
 import hashlib
+import re
 import os
 import shutil
 import sqlite3
@@ -36,6 +37,10 @@ STATUSES = ("new", "briefed", "dismissed")
 NEXT_STEPS = ("none", "ask_warren", "review_dcf", "find_cause")
 MOVER_THRESHOLD_PCT = 2.0
 FAIR_BAND = (0.85, 1.15)  # price/dcf ratio ~ fairly priced
+TICKER_RE = re.compile(r"^[A-Z]{1,6}$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MAX_BATCH = 100       # ingest cards per call (Muse-side routine)
+MAX_STATUS_BATCH = 200
 
 
 # --- table ----------------------------------------------------------------
@@ -89,16 +94,28 @@ def validate_finding(f):
     """-> error string or None. The bar, enforced at the door."""
     if not isinstance(f, dict):
         return "finding must be an object"
-    ticker = (f.get("ticker") or "").strip().upper()
-    if not ticker:
-        return "ticker required"
+    ticker = (f.get("ticker") or "").strip().upper() \
+        if isinstance(f.get("ticker"), str) else ""
+    if not TICKER_RE.match(ticker):
+        return "ticker must be a symbol like NVO"
     kind = f.get("kind")
     if kind not in KINDS:
         return f"kind must be one of {', '.join(KINDS)}"
     if not (f.get("headline") or "").strip():
         return "headline required"
-    if not (f.get("published_date") or "").strip():
-        return "published_date required (no undated findings)"
+    published = f.get("published_date")
+    if not isinstance(published, str) or not DATE_RE.match(published):
+        return "published_date must be YYYY-MM-DD (no undated findings)"
+    try:
+        datetime.strptime(published, "%Y-%m-%d")
+    except ValueError:
+        return "published_date is not a real calendar date"
+    source = f.get("source_url")
+    if source is not None and not (
+            isinstance(source, str)
+            and source.startswith(("https://", "http://",
+                                   "detector://"))):
+        return "source_url must be an http(s) URL"
     # A price move alone is not news: mover_cause needs the cause in
     # relevance and a source to check it against.
     if kind == "mover_cause":
@@ -106,6 +123,20 @@ def validate_finding(f):
             return "mover_cause requires a cause in relevance"
         if not (f.get("source_url") or "").strip():
             return "mover_cause requires source_url"
+        # The detector's own flag (cause needed, find_cause) is the
+        # one mover_cause without a real cause; an external card
+        # claiming a cause must actually state one, sourced.
+        is_flag = ((f.get("source_url") or "")
+                   .startswith("detector://")
+                   and (f.get("suggested_next_step") == "find_cause"))
+        if not is_flag and "cause needed" in (
+                (f.get("headline") or "") + " "
+                + (f.get("relevance") or "")).lower():
+            return ("mover_cause requires the actual cause, not a "
+                    "'cause needed' flag")
+        if not is_flag and (f.get("source_url") or "").startswith(
+                "detector://"):
+            return "mover_cause requires a real http(s) source"
     elif kind != "price_cross_dcf":
         # News kinds must cite where they came from. price_cross_dcf
         # is exempt: its source is our own dcf_history.
@@ -121,6 +152,15 @@ def ingest_findings(db, findings, db_path=None):
     """Insert finding cards, deduped on dedupe_key. A repeat of an
     already-briefed story is a duplicate, not a new finding — that
     is the no-repeat rule. -> {accepted, duplicates, rejected}."""
+    if findings is not None and not isinstance(findings, list):
+        return {"accepted": [], "duplicates": [],
+                "rejected": [{"finding": findings,
+                              "error": "findings must be a list"}]}
+    if findings and len(findings) > MAX_BATCH:
+        return {"accepted": [], "duplicates": [],
+                "rejected": [{"finding": None,
+                              "error": f"batch over {MAX_BATCH} "
+                                       "findings — split it"}]}
     ensure_findings_table(db, db_path)
     accepted, duplicates, rejected = [], [], []
     now = datetime.now(ET).strftime("%Y-%m-%d %H:%M %Z")
@@ -182,6 +222,39 @@ def set_status(db, finding_id, status):
         return {"ok": False, "error": "not_found"}
     return {"ok": True, "finding": _row_to_card(db.execute(
         _SELECT + " WHERE id=?", (finding_id,)).fetchone())}
+
+
+def set_status_batch(db, finding_ids, status):
+    """Batch mark-briefed / dismiss for the briefing routine: one
+    call after consuming new_findings. Unknown ids are reported in
+    not_found, never silently dropped; known ids still update."""
+    ensure_findings_table(db)
+    if status not in STATUSES:
+        return {"ok": False,
+                "error": f"status must be one of {', '.join(STATUSES)}"}
+    if not isinstance(finding_ids, list) or not finding_ids:
+        return {"ok": False, "error": "ids must be a non-empty list"}
+    if len(finding_ids) > MAX_STATUS_BATCH:
+        return {"ok": False,
+                "error": f"batch over {MAX_STATUS_BATCH} ids"}
+    ids = []
+    for i in finding_ids:
+        if isinstance(i, bool) or not isinstance(i, int):
+            return {"ok": False, "error": "ids must be integers"}
+        if i not in ids:
+            ids.append(i)
+    updated, not_found = [], []
+    for fid in ids:
+        cur = db.execute("UPDATE findings SET status=? WHERE id=?",
+                         (status, fid))
+        if cur.rowcount:
+            updated.append(_row_to_card(db.execute(
+                _SELECT + " WHERE id=?", (fid,)).fetchone()))
+        else:
+            not_found.append(fid)
+    db.commit()
+    return {"ok": not not_found, "status": status,
+            "updated": updated, "not_found": not_found}
 
 
 # --- deterministic detectors ------------------------------------------------

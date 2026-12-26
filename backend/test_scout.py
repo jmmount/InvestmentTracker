@@ -174,5 +174,87 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(s2["detectors"]["duplicates"], 2)
 
 
+class FeedCompletionTests(unittest.TestCase):
+    def test_batch_ingest_contract(self):
+        db = fresh_db()
+        cards = [card(headline=f"NVO story {i}",
+                      source_url=f"https://example.com/{i}")
+                 for i in range(3)]
+        r = scout.ingest_findings(db, cards)
+        self.assertEqual(len(r["accepted"]), 3)
+        # Non-list and oversized batches rejected whole.
+        self.assertEqual(
+            len(scout.ingest_findings(db, {"x": 1})["rejected"]), 1)
+        big = [card(headline=f"s{i}") for i in range(scout.MAX_BATCH + 1)]
+        r = scout.ingest_findings(db, big)
+        self.assertEqual(len(r["accepted"]), 0)
+        self.assertIn("split", r["rejected"][0]["error"])
+
+    def test_ingest_validation_dates_tickers_sources(self):
+        db = fresh_db()
+        cases = [
+            card(ticker="not a ticker"),
+            card(published_date="12/24/2026"),
+            card(published_date="2026-02-30"),
+            card(source_url="example.com/no-scheme"),
+            card(kind="mover_cause",
+                 headline="NVO moved — cause needed",
+                 relevance="cause needed",
+                 source_url="https://example.com/x"),
+            card(kind="mover_cause",
+                 headline="NVO +4% on approval",
+                 relevance="Approval.",
+                 source_url="detector://snapshot-movers"),
+        ]
+        r = scout.ingest_findings(db, cases)
+        self.assertEqual(len(r["accepted"]), 0, r)
+        self.assertEqual(len(r["rejected"]), len(cases))
+
+    def test_detector_flag_still_ingests_and_dedupes(self):
+        db = fresh_db()
+        snap = {"market_as_of": "2026-12-24", "positions": [
+            {"ticker": "STRL", "price": 292.81,
+             "day_change_pct": -3.4}]}
+        flags = scout.detect_movers(snap)
+        self.assertEqual(
+            len(scout.ingest_findings(db, flags)["accepted"]), 1)
+        self.assertEqual(
+            len(scout.ingest_findings(db, flags)["duplicates"]), 1)
+
+    def test_batch_briefed_and_dismiss(self):
+        db = fresh_db()
+        ids = [c["id"] for c in scout.ingest_findings(db, [
+            card(headline=f"NVO story {i}",
+                 source_url=f"https://example.com/{i}")
+            for i in range(3)])["accepted"]]
+        r = scout.set_status_batch(db, ids[:2], "briefed")
+        self.assertTrue(r["ok"])
+        self.assertEqual([c["id"] for c in r["updated"]], ids[:2])
+        self.assertEqual(
+            [c["id"] for c in
+             scout.list_findings(db, "new")["findings"]], [ids[2]])
+        r = scout.set_status_batch(db, [ids[2]], "dismissed")
+        self.assertTrue(r["ok"])
+        self.assertEqual(
+            len(scout.list_findings(db, "dismissed")["findings"]), 1)
+        # Briefed story never re-enters as new (no-repeat).
+        r = scout.ingest_findings(db, [card(
+            headline="NVO story 0",
+            source_url="https://example.com/0")])
+        self.assertEqual(len(r["duplicates"]), 1)
+
+    def test_batch_status_errors_reported(self):
+        db = fresh_db()
+        fid = scout.ingest_findings(db, [card()])["accepted"][0]["id"]
+        r = scout.set_status_batch(db, [fid, 9999], "briefed")
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["not_found"], [9999])
+        self.assertEqual(len(r["updated"]), 1)  # known id still done
+        for bad_ids, status in [([], "briefed"), ("1", "briefed"),
+                                ([True], "briefed"), ([fid], "acted")]:
+            self.assertFalse(
+                scout.set_status_batch(db, bad_ids, status)["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()
