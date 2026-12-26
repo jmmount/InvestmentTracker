@@ -80,7 +80,16 @@ def get_dcf_value(ticker):
         if value <= 0:
             return {"ticker": t, "dcf": None,
                     "dcf_note": "DCF equity value non-positive — N/A"}
-        return {"ticker": t, "dcf": round(value, 2), "dcf_note": ""}
+        # Live inputs ride along so Warren's sensitivity grid
+        # (backend/warren.py) recomputes from the same numbers,
+        # never from the final value alone.
+        return {"ticker": t, "dcf": round(value, 2), "dcf_note": "",
+                "dcf_inputs": {"fcf": fcf,
+                               "revenue_growth":
+                                   info.get("revenueGrowth"),
+                               "cash": info.get("totalCash"),
+                               "debt": info.get("totalDebt"),
+                               "shares": shares}}
     except Exception as e:
         return {"ticker": t, "dcf": None,
                 "dcf_note": f"lookup failed: {e}"[:80]}

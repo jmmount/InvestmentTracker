@@ -35,6 +35,10 @@ Endpoints:
                                    inserts exactly the confirmed lots
                                    and records the cash balance
                                    (backup of investments.db first)
+  GET  /api/warren/sensitivity?ticker=X
+                                 -> deterministic DCF sensitivity grid
+                                   (discount/terminal/growth) from live
+                                   stored inputs; N/A where DCF is N/A
   POST /api/consult              -> { action: "consult", messages }
                                    (Gemini chat grounded in the live
                                    payload; GEMINI_API_KEY from the
@@ -129,6 +133,9 @@ import edgar
 import clerk
 import finance_agents
 import scout
+# --- Warren sensitivity + claims (warren-sensitivity-claims) ---
+import warren
+# --- end Warren sensitivity + claims ---
 
 HERE = Path(__file__).parent
 DIST = HERE.parent / "frontend" / "dist"
@@ -1404,7 +1411,34 @@ def handle_consult(body):
                     break
     if focus_item:
         context["focus_ticker"] = focus_item
+    # --- Warren sensitivity + claims (warren-sensitivity-claims) ---
+    # Compact deterministic sensitivity per name (full grid at
+    # /api/warren/sensitivity); N/A / inputs-unavailable stated
+    # plainly, never estimated. Numbers only from live inputs.
+    _db = sqlite3.connect(DB_PATH)
+    try:
+        for _x in context["positions"]:
+            _x["dcf_sensitivity"] = warren.compact_sensitivity(
+                _db, _x["ticker"])
+        for _x in context["watchlist"]:
+            _x["dcf_sensitivity"] = warren.compact_sensitivity(
+                _db, _x.get("ticker"))
+        if focus_item:
+            context["focus_ticker"]["dcf_sensitivity"] = \
+                warren.sensitivity_for_ticker(_db, focus)
+    finally:
+        _db.close()
+    # --- end Warren sensitivity + claims ---
     system = WARREN_SYSTEM + json.dumps(context)
+    # --- Warren sensitivity + claims (warren-sensitivity-claims) ---
+    system += warren.CLAIMS_INSTRUCTION
+    system += (" Sensitivity: each name may carry dcf_sensitivity "
+               "(deterministic grid range around discount 10% / "
+               "terminal 3% / growth clamped 0-15% fading to 3%; "
+               "full grid for the focus ticker). Quote only those "
+               "computed values; where status is na or "
+               "inputs_unavailable, say so plainly.")
+    # --- end Warren sensitivity + claims ---
     if focus_item:
         system += (
             "\n\nJason has framed this question around "
@@ -1483,6 +1517,13 @@ def handle_consult(body):
     text = "".join(x.get("text") or "" for x in parts)
     if not text:
         return {"ok": False, "error": "empty_reply"}
+    # --- Warren sensitivity + claims (warren-sensitivity-claims) ---
+    # Structured claims for POST /api/auditor; missing/malformed
+    # claims parse to [] and never crash the reply. The claims line
+    # is stripped from the stored/shown reply text.
+    text, warren_claims = warren.parse_claims(
+        text, default_as_of=context.get("market_as_of"))
+    # --- end Warren sensitivity + claims ---
     consultation_id = body.get("consultation_id")
     title = None
     companies = []
@@ -1536,9 +1577,14 @@ def handle_consult(body):
             db.commit()
         finally:
             db.close()
+    # --- Warren sensitivity + claims (warren-sensitivity-claims) ---
     return {"ok": True, "reply": text, "test_mode": False,
+            "claims": warren_claims,
+            "dcf_sensitivity": (context.get("focus_ticker") or {})
+            .get("dcf_sensitivity"),
             "consultation_id": consultation_id, "title": title,
             "companies": companies}
+    # --- end Warren sensitivity + claims ---
 
 
 # ---------------------------------------------------------------------------
@@ -2200,6 +2246,22 @@ def handle_clerk_reject(proposal_id):
         DB_PATH, proposal_id)})
 
 
+# --- Warren sensitivity + claims (warren-sensitivity-claims) ---
+def handle_warren_sensitivity(ticker):
+    if not DB_PATH.exists():
+        return {"ok": False, "error": "no_db",
+                "message": "investments.db not found on this server."}
+    if not ticker:
+        return {"ok": False, "error": "bad_request",
+                "message": "ticker query parameter required."}
+    db = sqlite3.connect(DB_PATH)
+    try:
+        return {"ok": True, **warren.sensitivity_for_ticker(db, ticker)}
+    finally:
+        db.close()
+# --- end Warren sensitivity + claims ---
+
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=str(DIST), **kw)
@@ -2443,6 +2505,12 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(404, {"ok": False,
                                         "error": "not_found"})
             return self._json(200, handle_clerk_get(pid))
+        # --- Warren sensitivity + claims (warren-sensitivity-claims) ---
+        if parsed.path == "/api/warren/sensitivity":
+            from urllib.parse import parse_qs
+            ticker = (parse_qs(parsed.query).get("ticker") or [""])[0]
+            return self._json(200, handle_warren_sensitivity(ticker))
+        # --- end Warren sensitivity + claims ---
         # --- Scout (finance agents Step 3) ---
         if parsed.path == "/api/scout/findings":
             from urllib.parse import parse_qs
