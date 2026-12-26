@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
 """Finance agents Step 4 (Jason, 2026-12-25): the Clerk.
 
-The Clerk is the ONLY agent allowed to propose data changes, and it
-never writes on its own: a proposal is a structured, validated
-payload plus a preview diff (current -> proposed). Nothing reaches
-the portfolio tables until Jason explicitly confirms via the apply
-endpoint, at which point deterministic backend code — this module —
-re-verifies the preview against current data, backs up the DB,
-applies in a single transaction under an exclusive file lock, reads
-the change back, and runs the Steward. No LLM output is ever
-executed as SQL; payloads are validated field by field and unknown
-kinds/fields are rejected outright. Design:
+The Clerk is the ONLY agent allowed to propose data changes.
+Jason's way (2026-12-25, clerk-auto-apply): trusted sources
+auto-apply, ambiguity holds — he does NOT want routine approvals.
+A Fidelity statement upload and Jason's own direct instructions
+(source="jason") apply immediately after deterministic validation,
+DB backup, read-back, and a Steward check, with an after-the-fact
+report. Only failed validation (duplicate lot, totals that do not
+reconcile, unmatched ticker, unhandled/needs-review rows) holds as
+a pending proposal with the reason, for Jason to apply or reject.
+Untrusted/ambiguous proposals keep the original gated path: a
+structured, validated payload plus a preview diff, nothing written
+until Jason confirms via the apply endpoint, at which point this
+module re-verifies the preview, backs up the DB, applies in a
+single transaction under an exclusive file lock, reads the change
+back, and runs the Steward. No LLM output is ever executed as SQL;
+payloads are validated field by field and unknown kinds/fields are
+rejected outright. Design:
 ~/workspace/investments/finance-agents-design-2026-12-25.md
 """
 import fcntl
@@ -40,6 +47,12 @@ KINDS = {
                 {"purchase_type", "sector"}),
     "decision": ({"date", "ticker", "action"},
                  {"price", "dcf", "thesis", "invalidation"}),
+    # A held statement import: the full parsed statement plus the
+    # reasons auto-apply refused it. Applying it (Jason's confirm)
+    # runs the same fidelity_pdf.ingest the auto path would have.
+    "statement_import": ({"statement_period", "lots", "sales",
+                          "splits", "cash", "hold_reasons"},
+                         {"unhandled"}),
 }
 
 
@@ -194,6 +207,30 @@ def validate(kind, payload):
                 "sector": (payload.get("sector") or "").strip()
                 if isinstance(payload.get("sector"), (str, type(None)))
                 else _text(payload, "sector")}
+    if kind == "statement_import":
+        period = payload.get("statement_period")
+        if not isinstance(period, str) or not PERIOD_RE.match(period):
+            raise ClerkError("invalid_payload",
+                             "statement_period must be YYYY-MM.")
+        for f in ("lots", "sales", "splits", "hold_reasons"):
+            if not isinstance(payload.get(f), list):
+                raise ClerkError("invalid_payload",
+                                 f"{f} must be a list.")
+        cash = payload.get("cash")
+        if cash is not None and not (
+                isinstance(cash, dict)
+                and isinstance(cash.get("balance"), (int, float))
+                and not isinstance(cash.get("balance"), bool)
+                and cash["balance"] >= 0
+                and isinstance(cash.get("as_of"), str)
+                and DATE_RE.match(cash["as_of"])):
+            raise ClerkError("invalid_payload",
+                             "cash must be {balance, as_of} or null.")
+        return {"statement_period": period,
+                "lots": payload["lots"], "sales": payload["sales"],
+                "splits": payload["splits"], "cash": cash,
+                "hold_reasons": [str(r) for r in payload["hold_reasons"]],
+                "unhandled": payload.get("unhandled") or []}
     # decision
     action = payload.get("action")
     if action not in ACTIONS:
@@ -324,6 +361,24 @@ def preview(db, kind, p):
                 {"field": "lot_count", "current": basis["lots"],
                  "proposed": basis["lots"] + 1}],
             "basis": basis}
+    if kind == "statement_import":
+        return {
+            "kind": kind,
+            "summary": (f"HELD statement {p['statement_period']}: "
+                        + "; ".join(p["hold_reasons"])
+                        + f" ({len(p['lots'])} lots, "
+                          f"{len(p['sales'])} sales, "
+                          f"{len(p['splits'])} splits)"),
+            "changes": [
+                {"field": "lots", "current": None,
+                 "proposed": len(p["lots"])},
+                {"field": "cash", "current": _latest_cash(db),
+                 "proposed": p["cash"]}],
+            # Basis is the hold itself: stable, so Jason's confirm
+            # is never blocked as "stale" — ingest re-checks
+            # idempotency row by row instead.
+            "basis": {"hold_reasons": p["hold_reasons"],
+                      "statement_period": p["statement_period"]}}
     # decision: journal append; basis is the existing entry count for
     # the ticker so a duplicate draft is visible in the preview.
     count = 0
@@ -582,6 +637,30 @@ def _apply_locked(db_path, proposal_id, steward_check):
         backup = (str(db_path) + ".bak-clerk-apply-"
                   + _now().strftime("%Y%m%d-%H%M%S"))
         shutil.copyfile(db_path, backup)
+        if kind == "statement_import":
+            # Jason confirmed a held statement: ingest runs its own
+            # transaction/connection, so it cannot nest inside the
+            # proposal transaction below.
+            _, result, verified = _ingest_statement(db_path, p)
+            summary = (f"statement {p['statement_period']} applied "
+                       f"after hold: {len(result.get('inserted') or [])}"
+                       " lot(s) inserted")
+            with db:
+                db.execute(
+                    "UPDATE proposals SET status='applied',"
+                    " decided_at=?, applied_summary=? WHERE id=?",
+                    (_stamp(), summary, proposal_id))
+            steward = _steward_result(steward_check)
+            finance_agents.log_agent_run(
+                db, "clerk", "applied" if verified else "verify_failed",
+                input_ref=f"proposal:{proposal_id}",
+                output={"kind": kind, "summary": summary,
+                        "steward_ok": (steward or {}).get("ok")})
+            out = get_proposal(db_path, proposal_id)
+            out["verified"] = verified
+            out["db_backup"] = backup
+            out["steward"] = steward
+            return out
         try:
             with db:  # single transaction; rolls back on exception
                 summary, verify = _apply_write(db, kind, p)
@@ -637,3 +716,240 @@ def _apply_locked(db_path, proposal_id, steward_check):
         return result
     finally:
         db.close()
+
+
+# --- auto-apply (Jason's way: trusted applies, ambiguity holds) ----------
+
+def _steward_result(steward_check):
+    """Run the Steward; a failure (or crash) surfaces in the report
+    and never undoes a verified write."""
+    if steward_check is None:
+        return None
+    try:
+        return steward_check()
+    except Exception as e:
+        return {"ok": False, "summary": f"steward error: {e}"}
+
+
+def validate_statement(db_path, parsed, classified=None):
+    """Hold reasons for a parsed Fidelity statement, [] when it may
+    auto-apply. classified is the server preview classification
+    {lots/sales/splits: [{status}], unhandled: [...]} when available.
+    Only ambiguity holds: duplicate lot, totals that do not
+    reconcile, unmatched ticker, unhandled / needs-review rows."""
+    reasons = []
+    classified = classified or {}
+    period = parsed.get("statement_period")
+    if not isinstance(period, str) or not PERIOD_RE.match(period):
+        reasons.append(f"totals do not reconcile: bad statement "
+                       f"period {period!r}")
+    unhandled = (classified.get("unhandled")
+                 or parsed.get("unhandled") or [])
+    if unhandled:
+        reasons.append(
+            f"totals do not reconcile: {len(unhandled)} unhandled "
+            "row(s) the parser could not read (unmatched name or "
+            "unrecognized activity)")
+    cash = parsed.get("cash")
+    if not cash or not isinstance(cash.get("balance"), (int, float)) \
+            or cash["balance"] < 0 or not cash.get("as_of"):
+        note = parsed.get("cash_note") or "no readable core balance"
+        reasons.append(f"totals do not reconcile: cash — {note}")
+    totals = parsed.get("totals") or {}
+    if totals.get("lots") is not None \
+            and totals["lots"] != len(parsed.get("lots") or []):
+        reasons.append(
+            f"totals do not reconcile: statement says "
+            f"{totals['lots']} lots, parsed "
+            f"{len(parsed.get('lots') or [])}")
+    if totals.get("cash") is not None and cash \
+            and abs(totals["cash"] - cash["balance"]) > 0.01:
+        reasons.append(
+            f"totals do not reconcile: statement cash "
+            f"${totals['cash']:,.2f} vs parsed "
+            f"${cash['balance']:,.2f}")
+    db = sqlite3.connect(db_path)
+    try:
+        known = set()
+        if _table_exists(db, "tickers"):
+            known = {r[0] for r in db.execute("SELECT ticker FROM tickers")}
+        if cash and period and _table_exists(db, "cash_positions"):
+            row = db.execute(
+                "SELECT balance FROM cash_positions"
+                " WHERE statement_period=?", (period,)).fetchone()
+            if row and abs(row[0] - cash["balance"]) > 0.01:
+                reasons.append(
+                    f"totals do not reconcile: cash for {period} "
+                    f"already recorded as ${row[0]:,.2f}, statement "
+                    f"says ${cash['balance']:,.2f}")
+    finally:
+        db.close()
+    seen = set()
+    for i, lot in enumerate(parsed.get("lots") or []):
+        ticker = lot.get("ticker") or ""
+        if not TICKER_RE.match(ticker) or (known and ticker not in known):
+            reasons.append(f"unmatched ticker: {ticker!r} is not in "
+                           "the tickers registry")
+        key = (ticker, lot.get("purchase_date"), lot.get("shares"),
+               lot.get("purchase_price"), lot.get("purchase_type"))
+        if key in seen:
+            reasons.append(f"duplicate lot: {ticker} "
+                           f"{lot.get('purchase_date')} "
+                           f"{lot.get('shares')} @ "
+                           f"{lot.get('purchase_price')} appears twice")
+        seen.add(key)
+        status = ((classified.get("lots") or [{}] * (i + 1))[i]
+                  .get("status") if i < len(classified.get("lots") or [])
+                  else None)
+        if status == "already_in_db":
+            reasons.append(
+                f"duplicate lot: {ticker} {lot.get('purchase_date')} "
+                "already in the lots table (not from a prior "
+                "statement import)")
+        if not (isinstance(lot.get("shares"), (int, float))
+                and lot["shares"] > 0
+                and isinstance(lot.get("purchase_price"), (int, float))
+                and lot["purchase_price"] >= 0):
+            reasons.append(f"invalid lot: {ticker} shares/price")
+    for sale in classified.get("sales") or []:
+        if sale.get("status") == "needs_review":
+            reasons.append(
+                f"unmatched sale: {sale.get('ticker')} "
+                f"{sale.get('sale_date')} cannot be FIFO-matched")
+    for sp in classified.get("splits") or []:
+        if sp.get("status") == "needs_review" or not sp.get("ratio"):
+            reasons.append(
+                f"unresolved split: {sp.get('ticker')} "
+                f"{sp.get('split_date')} ratio unknown")
+    # Stable order, no repeats.
+    return list(dict.fromkeys(reasons))
+
+
+def _ingest_statement(db_path, parsed):
+    """Backup + fidelity_pdf.ingest + read-back. Shared by the auto
+    path and Jason's confirm of a held statement_import."""
+    import fidelity_pdf
+    backup = (str(db_path) + ".bak-clerk-statement-"
+              + _now().strftime("%Y%m%d-%H%M%S"))
+    shutil.copyfile(db_path, backup)
+    result = fidelity_pdf.ingest(str(db_path), {
+        "statement_period": parsed["statement_period"],
+        "lots": parsed.get("lots") or [],
+        "sales": parsed.get("sales") or [],
+        "splits": [s for s in parsed.get("splits") or []
+                   if s.get("ratio")],
+        "cash": parsed.get("cash")})
+    db = sqlite3.connect(db_path)
+    try:
+        verified = all(db.execute(
+            "SELECT 1 FROM lots WHERE row_num=?",
+            (x["row_num"],)).fetchone()
+            for x in result.get("inserted") or [])
+        cash = parsed.get("cash")
+        if cash:
+            verified = verified and db.execute(
+                "SELECT 1 FROM cash_positions WHERE statement_period=?"
+                " AND ABS(balance - ?) < 0.01",
+                (parsed["statement_period"], cash["balance"])
+            ).fetchone() is not None
+    finally:
+        db.close()
+    return backup, result, bool(verified)
+
+
+def auto_apply_statement(db_path, parsed, classified=None,
+                         steward_check=None):
+    """Trusted source: a Fidelity statement upload. Validates, then
+    either applies at once (backup, ingest, read-back, Steward,
+    after-the-fact report) or holds ONLY the ambiguity as a pending
+    statement_import proposal with its reasons. Nothing is applied
+    on a hold."""
+    reasons = validate_statement(db_path, parsed, classified)
+    if reasons:
+        proposal = create_proposal(db_path, "statement_import", {
+            "statement_period": parsed.get("statement_period") or "0000-00",
+            "lots": parsed.get("lots") or [],
+            "sales": parsed.get("sales") or [],
+            "splits": parsed.get("splits") or [],
+            "cash": parsed.get("cash"),
+            "hold_reasons": reasons,
+            "unhandled": (classified or {}).get("unhandled")
+            or parsed.get("unhandled") or []})
+        db = sqlite3.connect(db_path)
+        try:
+            finance_agents.log_agent_run(
+                db, "clerk", "held",
+                input_ref=f"statement:{parsed.get('statement_period')}",
+                output={"proposal": proposal["id"], "reasons": reasons})
+        finally:
+            db.close()
+        return {"auto_applied": False, "held": True,
+                "hold_reasons": reasons, "proposal": proposal,
+                "report": ("HELD — nothing applied. "
+                           + "; ".join(reasons)
+                           + f" Pending proposal #{proposal['id']} "
+                             "for Jason to apply or reject.")}
+    backup, result, verified = _ingest_statement(db_path, parsed)
+    steward = _steward_result(steward_check)
+    inserted = result.get("inserted") or []
+    db = sqlite3.connect(db_path)
+    try:
+        finance_agents.log_agent_run(
+            db, "clerk", "auto_applied" if verified else "verify_failed",
+            input_ref=f"statement:{parsed['statement_period']}",
+            output={"inserted": len(inserted),
+                    "cash": result.get("cash_recorded"),
+                    "steward_ok": (steward or {}).get("ok")})
+    finally:
+        db.close()
+    report = (
+        f"Auto-applied statement {parsed['statement_period']}: "
+        f"{len(inserted)} lot(s) inserted "
+        f"({', '.join(x['ticker'] for x in inserted) or 'none'}), "
+        f"{len(result.get('already_imported') or [])} already "
+        f"imported, {len(result.get('sales_inserted') or [])} "
+        f"sale(s), {len(result.get('splits_inserted') or [])} "
+        f"split(s), cash "
+        + (f"${result['cash_recorded']['balance']:,.2f} as of "
+           f"{result['cash_recorded']['as_of']}"
+           if result.get("cash_recorded") else "not recorded")
+        + f". Verified: {verified}. Backup: {backup}."
+        + (f" Steward: {steward.get('summary')}"
+           if steward else ""))
+    return {"auto_applied": True, "held": False, "hold_reasons": [],
+            "inserted": len(inserted),
+            "inserted_tickers": [x["ticker"] for x in inserted],
+            "already_imported": len(result.get("already_imported") or []),
+            "sales_inserted": result.get("sales_inserted") or [],
+            "splits_inserted": result.get("splits_inserted") or [],
+            "cash_recorded": result.get("cash_recorded"),
+            "verified": verified, "db_backup": backup,
+            "steward": steward, "report": report}
+
+
+def apply_direct(db_path, kind, payload, source=None,
+                 steward_check=None):
+    """Jason's direct instruction (source="jason": watchlist
+    add/remove, decision journal, cash update, lot add) applies
+    immediately — no routine approval step. Any other source keeps
+    the gated path: a pending proposal, nothing written."""
+    if kind == "statement_import":
+        raise ClerkError("invalid_payload",
+                         "statement_import is held-only; apply the "
+                         "pending proposal to confirm it.")
+    proposal = create_proposal(db_path, kind, payload)
+    if source != "jason":
+        return {"auto_applied": False, "held": True,
+                "hold_reasons": ["untrusted source — gated proposal"],
+                "proposal": proposal,
+                "report": (f"Pending proposal #{proposal['id']} "
+                           "(gated: source is not Jason).")}
+    applied = apply_proposal(db_path, proposal["id"],
+                             steward_check=steward_check)
+    return {"auto_applied": True, "held": False, "hold_reasons": [],
+            "proposal": applied, "verified": applied.get("verified"),
+            "db_backup": applied.get("db_backup"),
+            "steward": applied.get("steward"),
+            "report": (f"Applied Jason's {kind}: "
+                       f"{applied.get('applied_summary')} "
+                       f"Verified: {applied.get('verified')}.")}

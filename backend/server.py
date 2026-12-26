@@ -24,10 +24,13 @@ Endpoints:
                                    the lot date, with per-year and
                                    all-time totals (read-only)
   POST /api/upload-statement     -> multipart Fidelity statement PDF;
-                                   parses it and returns the lots it
-                                   would insert plus the core cash
-                                   balance it would record (preview
-                                   only — writes nothing to the DB)
+                                   Clerk auto-apply (Jason's way):
+                                   trusted statement applies at once
+                                   (backup, ingest, read-back, Steward,
+                                   after-the-fact report in clerk_auto);
+                                   only failed validation holds as a
+                                   pending proposal with its reason.
+                                   Preview fields ride along either way
   POST /api/upload-statement/confirm -> { statement_period, lots, cash }
                                    inserts exactly the confirmed lots
                                    and records the cash balance
@@ -75,10 +78,11 @@ Endpoints:
   POST /api/scout/findings/status
                                 -> { id, status } mark briefed /
                                    dismissed / new
-  POST /api/clerk/proposals      -> { kind, payload } — Clerk (finance
-                                   agents Step 4) proposal + preview
-                                   diff; writes nothing to portfolio
-                                   tables until confirmed
+  POST /api/clerk/proposals      -> { kind, payload, source? } — Clerk
+                                   proposal + preview diff, gated until
+                                   confirmed; source="jason" is Jason's
+                                   direct instruction and applies at
+                                   once (watchlist/decision/cash/lot)
   GET  /api/clerk/proposals      -> proposals (optional ?status=)
   GET  /api/clerk/proposals/{id} -> one proposal with its preview
   POST /api/clerk/proposals/{id}/apply
@@ -597,7 +601,29 @@ def handle_upload_statement(body, content_type):
         (CONSULT_DOCS_DIR / saved_as).write_bytes(data)
     except Exception:
         saved_as = None  # preview still works; saving is best-effort
+    # --- Clerk auto-apply (clerk-auto-apply) ---
+    # Trusted source: apply now, report after the fact; hold only
+    # failed validation as a pending proposal. The preview fields
+    # below ride along either way (confirm stays idempotent).
+    def _steward():
+        _db = sqlite3.connect(DB_PATH)
+        try:
+            return build_payload(_db)["steward"]
+        finally:
+            _db.close()
+    try:
+        clerk_auto = clerk.auto_apply_statement(
+            DB_PATH, parsed,
+            classified={"lots": lots, "sales": sales,
+                        "splits": splits, "unhandled": unhandled},
+            steward_check=_steward)
+    except Exception as e:
+        clerk_auto = {"auto_applied": False, "held": True,
+                      "hold_reasons": [f"auto-apply error: {e}"],
+                      "report": f"HELD — auto-apply failed: {e}"}
+    # --- end Clerk auto-apply ---
     return {"ok": True,
+            "clerk_auto": clerk_auto,
             "saved_as": saved_as,
             "statement_period": parsed["statement_period"],
             "filename": filename,
@@ -2125,6 +2151,20 @@ def _clerk_call(fn):
 
 
 def handle_clerk_create(body):
+    # --- Clerk auto-apply (clerk-auto-apply) ---
+    # source="jason" = Jason's direct instruction: apply immediately,
+    # no routine approval. Anything else stays a gated proposal.
+    if body.get("source") == "jason":
+        def steward():
+            db = sqlite3.connect(DB_PATH)
+            try:
+                return build_payload(db)["steward"]
+            finally:
+                db.close()
+        return _clerk_call(lambda: clerk.apply_direct(
+            DB_PATH, body.get("kind"), body.get("payload"),
+            source="jason", steward_check=steward))
+    # --- end Clerk auto-apply ---
     return _clerk_call(lambda: {"proposal": clerk.create_proposal(
         DB_PATH, body.get("kind"), body.get("payload"))})
 
