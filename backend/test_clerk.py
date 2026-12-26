@@ -25,6 +25,12 @@ def make_db(path):
                " as_of TEXT)")
     db.execute("INSERT INTO cash_positions VALUES"
                " ('2026-11', 615.79, '2026-11-30')")
+    db.execute("CREATE TABLE tickers (ticker TEXT PRIMARY KEY,"
+               " name TEXT, sector TEXT)")
+    db.executemany("INSERT INTO tickers VALUES (?,?,?)",
+                   [("NVO", "Novo Nordisk", "Health"),
+                    ("ORCL", "Oracle", "Tech"),
+                    ("AAPL", "Apple", "Tech")])
     db.execute("CREATE TABLE watchlist (ticker TEXT PRIMARY KEY,"
                " cik INTEGER NOT NULL, added_at TEXT NOT NULL,"
                " sort_order INTEGER)")
@@ -218,6 +224,177 @@ class ClerkTests(unittest.TestCase):
         db.close()
         listed = clerk.list_proposals(self.path, status="expired")
         self.assertEqual([x["id"] for x in listed], [p["id"]])
+
+
+def parsed_statement(**over):
+    base = {"statement_period": "2026-12",
+            "lots": [{"ticker": "NVO", "purchase_date": "12/20/2026",
+                      "shares": 5.0, "purchase_price": 40.0,
+                      "purchase_type": "Cash"}],
+            "sales": [], "splits": [], "unhandled": [],
+            "cash": {"balance": 700.0, "as_of": "2026-12-31"},
+            "cash_note": None}
+    base.update(over)
+    return base
+
+
+class ClerkAutoApplyTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "investments.db")
+        make_db(self.path)
+
+    def query(self, sql, args=()):
+        db = sqlite3.connect(self.path)
+        try:
+            return db.execute(sql, args).fetchall()
+        finally:
+            db.close()
+
+    def test_statement_auto_applies_with_backup_readback_steward(self):
+        r = clerk.auto_apply_statement(
+            self.path, parsed_statement(),
+            classified={"lots": [{"status": "new"}], "sales": [],
+                        "splits": [], "unhandled": []},
+            steward_check=lambda: {"ok": True, "summary": "pass"})
+        self.assertTrue(r["auto_applied"])
+        self.assertFalse(r["held"])
+        self.assertTrue(r["verified"])
+        self.assertTrue(os.path.exists(r["db_backup"]))
+        self.assertTrue(r["steward"]["ok"])
+        self.assertIn("Auto-applied statement 2026-12", r["report"])
+        self.assertEqual(self.query(
+            "SELECT ticker, shares FROM lots ORDER BY row_num"),
+            [("NVO", 10.0), ("NVO", 5.0)])
+        self.assertEqual(self.query(
+            "SELECT balance FROM cash_positions"
+            " WHERE statement_period='2026-12'"), [(700.0,)])
+        self.assertEqual(clerk.list_proposals(self.path), [])
+
+    def test_hold_on_duplicate_unreconciled_unmatched(self):
+        cases = [
+            # duplicate lot inside the statement
+            (parsed_statement(lots=parsed_statement()["lots"] * 2),
+             {"lots": [{"status": "new"}, {"status": "new"}]},
+             "duplicate lot"),
+            # duplicate vs DB (classified already_in_db)
+            (parsed_statement(),
+             {"lots": [{"status": "already_in_db"}]}, "duplicate lot"),
+            # totals do not reconcile: unhandled rows
+            (parsed_statement(unhandled=[{"date": "12/01/2026",
+                                          "line": "???"}]),
+             {"lots": [{"status": "new"}],
+              "unhandled": [{"date": "12/01/2026", "line": "???"}]},
+             "do not reconcile"),
+            # totals do not reconcile: cash lines disagree
+            (parsed_statement(cash=None,
+                              cash_note="core balance lines disagree"),
+             {"lots": [{"status": "new"}]}, "do not reconcile"),
+            # totals do not reconcile: declared totals mismatch
+            (parsed_statement(totals={"lots": 3, "cash": 700.0}),
+             {"lots": [{"status": "new"}]}, "do not reconcile"),
+            # unmatched ticker (not in registry)
+            (parsed_statement(lots=[{"ticker": "ZZZZ",
+                                     "purchase_date": "12/20/2026",
+                                     "shares": 1.0,
+                                     "purchase_price": 10.0,
+                                     "purchase_type": "Cash"}]),
+             {"lots": [{"status": "new"}]}, "unmatched ticker"),
+        ]
+        for parsed, classified, needle in cases:
+            classified = {"sales": [], "splits": [],
+                          "unhandled": [], **classified}
+            r = clerk.auto_apply_statement(self.path, parsed,
+                                           classified=classified)
+            self.assertFalse(r["auto_applied"], needle)
+            self.assertTrue(r["held"])
+            self.assertTrue(any(needle in x
+                                for x in r["hold_reasons"]),
+                            r["hold_reasons"])
+            self.assertEqual(r["proposal"]["status"], "pending")
+            self.assertEqual(r["proposal"]["kind"], "statement_import")
+            # Nothing applied on a hold.
+            self.assertEqual(self.query("SELECT COUNT(*) FROM lots"),
+                             [(1,)])
+            self.assertEqual(self.query(
+                "SELECT COUNT(*) FROM cash_positions"
+                " WHERE statement_period='2026-12'"), [(0,)])
+
+    def test_held_statement_applies_on_jason_confirm(self):
+        r = clerk.auto_apply_statement(
+            self.path,
+            parsed_statement(lots=[{"ticker": "ZZZZ",
+                                    "purchase_date": "12/20/2026",
+                                    "shares": 1.0,
+                                    "purchase_price": 10.0,
+                                    "purchase_type": "Cash"}]),
+            classified={"lots": [{"status": "new"}], "sales": [],
+                        "splits": [], "unhandled": []})
+        self.assertTrue(r["held"])
+        applied = clerk.apply_proposal(
+            self.path, r["proposal"]["id"],
+            steward_check=lambda: {"ok": True, "summary": "pass"})
+        self.assertEqual(applied["status"], "applied")
+        self.assertTrue(applied["verified"])
+        self.assertEqual(self.query(
+            "SELECT COUNT(*) FROM lots WHERE ticker='ZZZZ'"), [(1,)])
+
+    def test_direct_jason_instruction_applies_immediately(self):
+        for kind, payload in [
+                ("watchlist_add", {"ticker": "AAPL", "cik": 320193}),
+                ("decision", {"date": "2026-12-25", "ticker": "NVO",
+                              "action": "hold"}),
+                ("cash_update", {"amount": 800.0,
+                                 "as_of": "2026-12-31"})]:
+            r = clerk.apply_direct(
+                self.path, kind, payload, source="jason",
+                steward_check=lambda: {"ok": True, "summary": "pass"})
+            self.assertTrue(r["auto_applied"], kind)
+            self.assertTrue(r["verified"], kind)
+            self.assertEqual(r["proposal"]["status"], "applied")
+        self.assertEqual(self.query(
+            "SELECT COUNT(*) FROM watchlist WHERE ticker='AAPL'"),
+            [(1,)])
+        self.assertEqual(self.query("SELECT COUNT(*) FROM decisions"),
+                         [(1,)])
+        # watchlist_remove direct too
+        r = clerk.apply_direct(self.path, "watchlist_remove",
+                               {"ticker": "AAPL"}, source="jason")
+        self.assertTrue(r["auto_applied"])
+        self.assertEqual(self.query(
+            "SELECT COUNT(*) FROM watchlist WHERE ticker='AAPL'"),
+            [(0,)])
+
+    def test_untrusted_source_stays_gated(self):
+        r = clerk.apply_direct(self.path, "watchlist_remove",
+                               {"ticker": "ORCL"}, source="scout")
+        self.assertFalse(r["auto_applied"])
+        self.assertEqual(r["proposal"]["status"], "pending")
+        self.assertEqual(self.query(
+            "SELECT COUNT(*) FROM watchlist WHERE ticker='ORCL'"),
+            [(1,)])
+
+    def test_steward_failure_surfaces_not_undoes(self):
+        def boom():
+            raise RuntimeError("steward exploded")
+        r = clerk.auto_apply_statement(
+            self.path, parsed_statement(),
+            classified={"lots": [{"status": "new"}], "sales": [],
+                        "splits": [], "unhandled": []},
+            steward_check=boom)
+        self.assertTrue(r["auto_applied"])
+        self.assertTrue(r["verified"])
+        self.assertFalse(r["steward"]["ok"])
+        self.assertIn("steward error", r["report"])
+        self.assertEqual(self.query("SELECT COUNT(*) FROM lots"),
+                         [(2,)])
+        r2 = clerk.apply_direct(
+            self.path, "cash_update",
+            {"amount": 900.0, "as_of": "2027-01-31"}, source="jason",
+            steward_check=lambda: {"ok": False,
+                                   "summary": "failed: refresh_fresh"})
+        self.assertTrue(r2["auto_applied"])
+        self.assertFalse(r2["steward"]["ok"])
 
 
 if __name__ == "__main__":
