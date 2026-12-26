@@ -1,7 +1,13 @@
 # Investment Tracker — Backend
 
-Stdlib-only Python. Serves the built frontend (`../dist`) and the
+Stdlib-only Python. Serves the built frontend (`frontend/dist`) and the
 portfolio API from `investments.db` — no sheet, no Google credentials.
+Design document, schedules, DB model and agent inputs/outputs:
+[`../README.md`](../README.md).
+
+**No app-level auth.** The server binds `0.0.0.0:8768` by default and
+Jason reaches it over Tailscale; network reachability (the tailnet) is
+the access boundary — there is no login in the code.
 
 ## Run
 
@@ -20,8 +26,11 @@ request, so a refresh shows up on the next page load — no restart.
 - `GET /api/portfolio` — the portfolio JSON (same shape the old Apps
   Script `doGet` returned): totals, positions, sectors, buy candidates,
   history, plus a `cash` block (`{ balance, statement_period, as_of }`
-  from the latest recorded statement, or `null`) — the holdings total
-  stays holdings-only; cash is a separate line, never folded in. History
+  from the latest recorded statement, or `null`). The portfolio total
+  **includes** the SPAXX cash balance (total = holdings + cash; gain
+  dollars are holdings-only and the gain-% cost base includes the cash
+  balance — cash is never added twice). Per-position DCF convergence
+  and the Steward result are embedded. History
   points are `{ date, value, cost }` — `cost` is the total cost (cash
   lots only, with the +$0.12 adjustment) at that snapshot, so the
   frontend can compute the gain or loss earned within each quarter/year.
@@ -30,12 +39,17 @@ request, so a refresh shows up on the next page load — no restart.
   adjustment on the Nov 2026 seed lots (raw cash sum $4,956.17 vs
   Jason's settled $4,956.29), read from `sync_meta`.
 - `POST /api/upload-statement` — multipart Fidelity statement PDF;
-  returns the preview (lots, sales and splits to insert with
-  per-item status — sales FIFO-matched with estimated cost basis
-  and realized gain, split ratios explicit or flagged inferred —
-  the core cash balance that would be recorded, rows that need
-  review). Writes nothing; the PDF is parsed from a temp file
-  that is deleted right after parsing. Needs `pdftotext` (poppler)
+  **Clerk auto-apply** (Jason, 2026-12-25): a trusted, unambiguous
+  statement applies immediately (DB backup, `fidelity_pdf.ingest`,
+  read-back verification, Steward re-check, after-the-fact report in
+  the `clerk_auto` response field; preview fields — lots, sales and
+  splits with per-item status, core cash balance, rows needing review
+  — ride along either way). Only failed validation (duplicate lot,
+  totals that don't reconcile, unmatched ticker, unmatched sale /
+  unresolved split) holds as a pending `statement_import` proposal
+  for Jason to apply/reject; nothing is applied on a hold. Uploaded
+  PDFs are saved under `backend/documents/` (named by statement
+  period) and synced to Drive by Muse. Needs `pdftotext` (poppler)
   on the machine running the server.
 - `POST /api/upload-statement/confirm` — `{ statement_period, lots,
   sales, splits, cash }`; backs up `investments.db`, inserts exactly
@@ -48,10 +62,24 @@ request, so a refresh shows up on the next page load — no restart.
   (applied at read time by `fidelity_pdf.replay`, which the refresh
   shares — lots are never rewritten). A confirm with zero lots is
   allowed when it carries sales, splits or a cash position.
-- `POST /api/consult` — `{ action: "consult", messages: [...] }`.
+- `POST /api/consult` — Warren: `{ action: "consult", messages: [...] }`.
   Gemini chat grounded in the live payload (`gemini-3.8-flash`,
-  thinking off). Needs `GEMINI_API_KEY` in the environment; without it
-  the action answers `{ ok: false, error: "not_configured" }`.
+  thinking off), with deterministic DCF sensitivity per name in context
+  and a machine-checked `CLAIMS_JSON` line returned as `claims` for
+  Auditor verification. Needs `GEMINI_API_KEY` in the environment /
+  gitignored `backend/.env`; without it the action answers
+  `{ ok: false, error: "not_configured" }`.
+- Agents (see root README for inputs/outputs): `GET /api/steward`,
+  `GET /api/reporter`, `POST /api/auditor` (structured claims),
+  `GET /api/agent-runs?limit=50` (Agents view),
+  `GET /api/warren/sensitivity?ticker=X` (deterministic DCF grid;
+  N/A / `inputs_unavailable` stated, never estimated),
+  Scout findings `GET/POST /api/scout/findings` plus
+  `/{id}/briefed`, `/{id}/dismiss` and batch `/briefed`, `/dismiss`,
+  Clerk `GET/POST /api/clerk/proposals` plus `/{id}`, `/{id}/apply`,
+  `/{id}/reject` (`source="jason"` direct instructions auto-apply;
+  other proposals are gated until Jason confirms),
+  `GET /api/dividends`, `GET /api/refresh-status`.
 - `GET /api/watchlist` — the watchlist: one item per ticker (name from
   the `tickers` table first, then EDGAR, sector from the `tickers`
   table, DCF value from `market_data`, current price with day,
@@ -68,6 +96,8 @@ request, so a refresh shows up on the next page load — no restart.
   `{ ok: false, error: "unknown_ticker" }`.
 - `POST /api/watchlist/refresh` — `{ ticker }`; re-fetches EDGAR and
   recomputes the stored metrics for a watched ticker.
+- `POST /api/watchlist/reorder` — `{ tickers: [...] }`; saves Jason's
+  drag-to-reorder card positions (`watchlist.sort_order`).
 - `DELETE /api/watchlist?ticker=X` — removes the ticker and its cached
   metrics.
 
@@ -89,7 +119,11 @@ growth YoY for the last four quarters only (`Revenues`, same quarter
 prior year), return on equity (`NetIncomeLoss` / average
 `StockholdersEquity`), R&D as share of revenue
 (`ResearchAndDevelopmentExpense` / `Revenues`), net margin
-(`NetIncomeLoss` / `Revenues`). Revenue falls back to
+(`NetIncomeLoss` / `Revenues`) — plus, since PR #30, eight more:
+gross margin, operating margin, interest coverage, ROIC (effective
+tax rate, 21% statutory fallback noted), FCF margin, net debt/EBITDA,
+dividend payout ratio, and 5-year share-count change (sixteen metrics
+in all). Revenue falls back to
 `RevenueFromContractWithCustomerExcludingAssessedTax` where a filer
 does not tag plain `Revenues`. Every series is keyed by the year of
 the `end` date, never by `fy` — `fy` is the filing year, so a 2015
@@ -115,13 +149,22 @@ EDGAR's `entityName`, then the SEC tickers-file title — EDGAR's
 entityName can be wrong for a filer (BAC's CIK reports "BofA Finance
 LLC", not Bank of America).
 
-## Refresh (twice daily, on the VM)
+## Refresh (twice daily, on the Pro)
 
-`~/workspace/investments/refresh_db.py` reads the lots, fetches prices /
-DCF / names from yfinance, and writes `market_data`,
+The Pro crontab runs this repo's `refresh/refresh_db.py` at **04:30 and
+16:30 daily** against `backend/investments.db` directly (verified
+2026-12-25; venv python `~/.venvs/tracker-refresh`, log
+`refresh/refresh.log`) — it no longer runs on the VM, and the old
+merge/push-to-server step is not scheduled. It reads the lots, fetches
+prices / DCF / names from yfinance, and writes `market_data`,
 `portfolio_totals` and `portfolio_snapshots` for the prices' trading
-date, plus `latest.json` and the briefing charts. It never touches the
-lots. It also writes one `price_history` row per holding per run (the
+date, plus `refresh/latest.json` (with Steward, Reporter and Scout
+detector results embedded), `dcf_history` / `dcf_inputs`, agent-run
+rows, and the briefing charts; an flock serializes cron and
+watchlist-triggered runs. Legacy column/field names `graham`,
+`graham_note`, `below_graham` still exist in the schema and in
+`latest.json` aliases — since PR #32 they hold the **DCF** values,
+never Graham numbers. It never touches the lots. It also writes one `price_history` row per holding per run (the
 watchlist card's 6M/1Y changes read from there) and backfills each
 holding with daily closes once (the sheet-era weekly rows match no
 daily close and would skew the changes) — the backfill prunes the
@@ -144,18 +187,20 @@ python3 backend/fidelity_pdf.py statement.pdf [--db PATH] [--dry-run]
 Parses the statement's dividend-reinvestment rows into lots
 (idempotent — re-running a statement inserts nothing; a backup copy of
 the DB is taken before any write). Cash buys from a "Securities Bought
-& Sold" section become Cash lots (sales are reported for review, never
-auto-ingested); that parser is written defensively and is unverified
-against a real buy, since no statement seen so far contains the
-section. Ticker names resolve from the statement's Holdings section
+& Sold" section become Cash lots; sales are FIFO-matched into `sales`
+(unmatched stay `needs_review` and are never applied) and splits into
+`splits` (applied at read time by replay). Through the app, a trusted
+statement auto-applies via the Clerk (above) and only ambiguity holds;
+the buy/sell/split parsers remain unverified until a real statement
+contains them. Ticker names resolve from the statement's Holdings section
 first, then from the DB's `tickers` names — no hardcoded alias map
 remains except the core-fund classification (SPAXX is never a lot).
 The statement's core cash balance is recorded per period in
 `cash_positions` (no backfill — recording starts with the next upload).
 See the module docstring for the layout it expects and what it reports
-as needing review. The PDF itself
-stays where Jason put it; never copy it into the repo. The Upload
-statement tab in the app drives this same parser through
-`POST /api/upload-statement` (preview) and
-`POST /api/upload-statement/confirm` (insert) — the CLI is the same
-flow without the preview screen.
+as needing review. Uploaded PDFs are saved under `backend/documents/`
+(gitignored, synced to Drive by Muse) — never commit one to the repo.
+The Upload statement tab in the app drives this same parser through
+`POST /api/upload-statement` (Clerk auto-apply or hold, preview fields
+included) and `POST /api/upload-statement/confirm` (idempotent
+confirm) — the CLI is the same parser without the app screen.
