@@ -209,6 +209,23 @@ class TableTests(unittest.TestCase):
         self.assertEqual(row, ("steward", "pass"))
 
 
+class AgentRunsTests(unittest.TestCase):
+    def test_list_agent_runs_newest_first(self):
+        db = sqlite3.connect(":memory:")
+        self.assertEqual(fa.list_agent_runs(db), [])  # no table yet
+        fa.log_agent_run(db, "steward", "pass", input_ref="2026-12-24",
+                         output={"summary": "all checks pass"})
+        fa.log_agent_run(db, "scout", "pass",
+                         output={"accepted": 2})
+        runs = fa.list_agent_runs(db, limit=1)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["agent"], "scout")
+        self.assertEqual(runs[0]["output"], {"accepted": 2})
+        runs = fa.list_agent_runs(db, limit="bogus")
+        self.assertEqual([r["agent"] for r in runs],
+                         ["scout", "steward"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
