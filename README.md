@@ -28,7 +28,7 @@ Four parts, one database:
 | Backend | `backend/server.py` | Python **stdlib only** (`http.server.ThreadingHTTPServer`), binds `0.0.0.0:8768` by default (`INVESTMENT_TRACKER_HOST` / `INVESTMENT_TRACKER_PORT` / `--port`). Serves the SPA and the JSON API; reads SQLite on every request, so a refresh shows up on the next page load with no restart. Agent modules sit beside it: `finance_agents.py` (Steward, convergence, Reporter, Auditor), `scout.py`, `clerk.py`, `warren.py` (DCF sensitivity + claims), `edgar.py` (SEC EDGAR), `fidelity_pdf.py` (statement parser/ingest). |
 | Database | `backend/investments.db` | SQLite, the system of record. **Not in git.** Lots, market data, snapshots, watchlist, consultations, findings, proposals, agent runs — full model below. |
 | Refresh | `refresh/refresh_db.py` | Twice-daily job (cron, below). Fetches prices/DCF/names via yfinance, writes market data + snapshots + `dcf_history`/`dcf_inputs`, runs Steward/Reporter/Scout detectors, and writes `refresh/latest.json`, a dated snapshot JSON, and briefing charts. Serialized by an flock (`refresh/.refresh.lock`) so cron and watchlist-triggered runs never write at once. |
-| Muse-side routines | Outside this repo | The 5:00 AM ET morning briefing consumes `latest.json` (Reporter fact set + Scout findings); the Scout news search runs Muse-side and posts finding cards to the API; uploaded documents are synced to a Google Drive folder by Muse. None of this code is in the repo. |
+| Muse-side routines | Outside this repo | The 5:00 AM ET morning briefing (Muse cron `inbox-morning-briefing`, daily 05:00 America/New_York, verified 2026-12-25) consumes `latest.json` (Reporter fact set gated on Steward, plus Scout `new_findings`, batch-marking consumed findings briefed); a Scout news search can post finding cards to the API (no separate fixed Scout-search cron); uploaded documents are synced to a Google Drive folder by Muse. None of this code is in the repo. |
 
 ### System diagram
 
@@ -65,7 +65,7 @@ flowchart TB
 
     subgraph Muse["Muse-side routines (outside repo)"]
         BR["Morning briefing<br/>5:00 AM ET"]
-        SS["Scout news search<br/>(no fixed cron in repo)"]
+        SS["Scout news search<br/>(no separate fixed cron;<br/>briefing cron consumes findings)"]
         DR["Drive sync of uploaded<br/>documents"]
     end
 
@@ -116,13 +116,21 @@ flowchart TB
    base, so gain dollars are holdings-only), and embeds per-position
    convergence, the Steward result, and the Reporter fact set.
 3. **Briefing (scheduled, Muse-side).** The 5:00 AM ET morning briefing
-   fetches `latest.json`, gates on `steward.ok` / `reporter.degraded`,
-   reads movers / buy candidates / Friday list from the Reporter fact set
-   and new Scout findings, then batch-marks consumed findings briefed.
+   (Muse cron `inbox-morning-briefing`, daily 05:00 America/New_York;
+   Scout consumption is in that cron's instructions, verified
+   2026-12-25) fetches `latest.json`, gates on `steward.ok` /
+   `reporter.degraded`, reads movers / buy candidates / Friday list from
+   the Reporter fact set and `scout.new_findings` (finding the actual
+   sourced cause for any `mover_cause` flag before briefing it), then
+   batch-marks consumed findings briefed via
+   `POST /api/scout/findings/briefed`.
 4. **Scout search (Muse-side, event/routine).** News search happens
    outside the repo; results arrive as structured finding cards via
    `POST /api/scout/findings`, where dedupe and the bar (closed kind list,
-   dated, sourced) are enforced.
+   dated, sourced) are enforced. There is no separate fixed
+   Scout-search cron (checked 2026-12-25); the briefing cron's own
+   holdings-news search and `mover_cause` cause-finding are consumption,
+   not a scheduled findings ingest.
 5. **Statement import (event).** Jason uploads a Fidelity PDF in the app.
    `fidelity_pdf.py` parses it (`pdftotext -layout`); the Clerk
    auto-applies trusted, unambiguous statements immediately (backup,
@@ -142,13 +150,13 @@ flowchart TB
 | When | What runs | Verified how |
 |---|---|---|
 | **04:30 and 16:30 daily** (Pro local time; Jason is ET) | `refresh_db.py` via Pro crontab: market refresh, then DCF history + convergence, Steward, Reporter, Scout detectors, `latest.json` | Pro `crontab -l`, 2026-12-25: `30 4 * * *` and `30 16 * * *`, venv python, `--db backend/investments.db`, log to `refresh/refresh.log` |
-| **5:00 AM ET daily** | Muse morning briefing consumes `latest.json` (Reporter + Scout, gated on Steward) | Muse-side routine, outside this repo; not verifiable from repo code |
+| **5:00 AM ET daily** | Muse morning briefing consumes `latest.json` (Reporter + Scout `new_findings`, gated on Steward; consumed findings batch-marked briefed) | Muse cron `inbox-morning-briefing`, daily 05:00 America/New_York, instructions verified 2026-12-25 (outside this repo) |
 | On statement upload | Fidelity parse → Clerk auto-apply or hold | `backend/server.py` `POST /api/upload-statement` |
 | On Jason's direct instruction (`source="jason"`) | Clerk applies immediately | `backend/clerk.py` `apply_direct` |
 | On other/ambiguous proposal | Clerk holds as pending until Jason applies/rejects | `backend/clerk.py` |
 | On request | Warren consultation (Gemini), Warren sensitivity endpoint, Auditor claim check, Steward/Reporter endpoints, Agents view reads | `backend/server.py` routes |
 | On watchlist add | EDGAR fetch + background refresh kick | `backend/server.py` |
-| Muse-side routine, **no fixed cron in this repo** | Scout news search → `POST /api/scout/findings` | `backend/scout.py` docstring: "The LLM search happens Muse-side" |
+| Muse-side routine, **no separate fixed cron** | Scout news search → `POST /api/scout/findings` | `backend/scout.py` docstring: "The LLM search happens Muse-side"; Muse schedule list checked 2026-12-25 — Scout *consumption* is in the 5:00 AM briefing cron, a separate search ingest is not scheduled |
 
 ## Services used
 
@@ -158,7 +166,7 @@ flowchart TB
 | SQLite | System of record (`backend/investments.db`) | Not in git. Structural changes (new tables) are backup-first in code. |
 | React 18 + Vite 5 | Frontend SPA | `frontend/package.json`; build output `frontend/dist/` served by the backend. |
 | yfinance (+ pandas, matplotlib) | Refresh only: prices, DCF inputs (FCF, revenue growth, cash, debt, shares), company names/sectors, dividend history, `^GSPC` closes; briefing charts | `refresh/requirements.txt` (yfinance, matplotlib, pandas), run from a dedicated venv on the Pro (`~/.venvs/tracker-refresh`). Yahoo Finance is the upstream source. |
-| SEC EDGAR | Watchlist fundamentals: `https://www.sec.gov/files/company_tickers.json` (ticker → CIK, cached 24 h in memory) and `https://data.sec.gov/api/xbrl/companyfacts/CIK##########.json` (XBRL facts) | Stdlib client in `backend/edgar.py`; identifying User-Agent; 0.15 s request gap (SEC limit 10 req/s). Hit only on watchlist add/refresh. Seven metrics computed in code (current ratio, debt/equity, FCF, revenue CAGR + quarterly YoY, ROE, R&D share, net margin); see `backend/README.md`. |
+| SEC EDGAR | Watchlist fundamentals: `https://www.sec.gov/files/company_tickers.json` (ticker → CIK, cached 24 h in memory) and `https://data.sec.gov/api/xbrl/companyfacts/CIK##########.json` (XBRL facts) | Stdlib client in `backend/edgar.py`; identifying User-Agent; 0.15 s request gap (SEC limit 10 req/s). Hit only on watchlist add/refresh. Sixteen metrics computed in code (the original seven — current ratio, debt/equity, FCF, revenue CAGR + quarterly YoY, ROE, R&D share, net margin — plus gross/operating margin, interest coverage, ROIC, FCF margin, net debt/EBITDA, dividend payout ratio, 5-year share-count change); see `backend/README.md`. |
 | Google Gemini API | Warren consultation chat and document briefs | `generativelanguage.googleapis.com/v1beta`. Models in code: `gemini-3.8-flash` for chat (thinking off), `gemini-3.1-pro-preview` for document analysis/titles (thinking budget 8192). Key from `GEMINI_API_KEY` in the backend environment / gitignored `backend/.env` — backend-only, never in the repo or frontend. Without a key the endpoint returns `not_configured`. |
 | poppler (`pdftotext`) | Fidelity statement PDF → text (`-layout`) | Must be installed on the machine running the server; missing binary returns a named error. |
 | Tailscale | Private network access to the Pro | App binds `0.0.0.0:8768`; Jason reaches it over the tailnet. There is no app-level auth in the code — network reachability is the boundary. |
@@ -225,7 +233,7 @@ portfolio data.
 | **DCF convergence tracker** (`finance_agents.convergence*`) | Every refresh (records `dcf_history`, attaches reads); computed on read for API payload | `dcf_history` ⋈ `price_history` per ticker | Per position: status (`ok`/`collecting`/`na`/`no_history`), gap %, and at ≥20 points window stats (20/60/120/250d, primary 60d): classification Converging/Flat/Diverging, closing pts/week, R², ETA weeks (only if Converging and R² ≥ 0.4), acceleration, price-vs-DCF-revision decomposition. Under 20 points it says "collecting" — no fabricated velocity | `dcf_history` rows (refresh) | None (read-only math); N/A tickers get no history and no read |
 | **Reporter** (`finance_agents.reporter_facts`) | Every refresh (embedded in `latest.json`); on demand `GET /api/reporter` | Snapshot + Steward result | One verified fact set for every surface: totals (with gain basis stated), movers (>2% day), buy candidates (price < DCF, with convergence summary), Friday list (stocks only, DCF or "DCF N/A", `needs_reason` under −7% week), per-position facts, close/refresh dates, `degraded` flag + warning when Steward failed | `agent_runs` row at refresh only | Degraded fact sets must be labelled with close date + failed checks; selects and labels, never interprets |
 | **Scout — detectors** (`scout.run_detectors`) | Every refresh (04:30 + 16:30 cron) | Snapshot + `dcf_history`/`price_history` | Finding cards via the same ingest path: price crossing DCF (either direction), mover >2% flagged "cause needed" (`find_cause` — a flag, not news), convergence classification change / fair-band (price/DCF 0.85–1.15) entry | `findings` rows + `agent_runs` row | Dedupe + bar enforced at ingest; mover flags must never reach the briefing as a story |
-| **Scout — news search** (Muse-side) | Muse-side routine; **no fixed cron in this repo** — findings arrive by `POST /api/scout/findings` whenever the routine runs | Holdings + watchlist news (earnings/guidance, dividend changes, major analyst actions, thesis-changing filings, sourced mover causes) | Structured finding cards `{ticker, kind, headline, source_url, published_date, relevance, suggested_next_step}`; ingest returns accepted / duplicates / rejected | `findings` rows (status `new`); briefing marks `briefed`/`dismissed` (single or batch endpoints) | Bar enforced at the door: closed kind list, real published date, http(s) source required (except `price_cross_dcf`), `mover_cause` requires an actual sourced cause; dedupe_key prevents repeating a briefed story; batch ≤100 |
+| **Scout — news search** (Muse-side) | Muse-side routine; **no separate fixed cron** — findings arrive by `POST /api/scout/findings` whenever the routine runs; consumption (read `scout.new_findings`, batch-mark briefed) is in the 5:00 AM ET briefing cron | Holdings + watchlist news (earnings/guidance, dividend changes, major analyst actions, thesis-changing filings, sourced mover causes) | Structured finding cards `{ticker, kind, headline, source_url, published_date, relevance, suggested_next_step}`; ingest returns accepted / duplicates / rejected | `findings` rows (status `new`); briefing marks `briefed`/`dismissed` (single or batch endpoints) | Bar enforced at the door: closed kind list, real published date, http(s) source required (except `price_cross_dcf`), `mover_cause` requires an actual sourced cause; dedupe_key prevents repeating a briefed story; batch ≤100 |
 | **Warren** (Gemini persona in `server.py` + `warren.py`) | On request: `POST /api/consult` (chat), `GET /api/warren/sensitivity?ticker=X` (grid) | Live portfolio + watchlist JSON (positions, EDGAR metrics, DCF, compact sensitivity per name; full grid for a focus ticker), optional attached document brief, chat history (last 10 turns) | Chat reply (verdict-first; full 8-part framework only on request) ending in a machine-checked `CLAIMS_JSON` line (stripped before display/storage, returned as `claims`); sensitivity endpoint returns deterministic grid: discount 8–12% × terminal 1–4% matrix, growth ±5 pts series, base + range — or `na` / `inputs_unavailable` stated plainly, never estimated | Consultation tables (`consultations`, `consult_messages`, `consultation_companies`); sensitivity is read-only | Numbers must come from the supplied JSON / computed grid; DCF N/A is stated, never estimated; claims are Auditor-checkable (the consult endpoint returns them — it does not itself run the Auditor) |
 | **Auditor** (`finance_agents.auditor_check`) | On request: `POST /api/auditor` with structured claims (e.g. Warren's `claims`, briefing numbers) | Reporter fact set (rebuilt live) + claims `[{ticker?, field, value, label?, as_of?}]` | Per claim `verified` / `corrected` (with source value) / `blocked` (with reason), counts, cash-arithmetic check, `degraded_input` flag; `ok` false if anything blocked | `agent_runs` row only | Blocked means blocked: Graham-labelled anchors, numeric DCF where source is N/A, wrong `as_of`, unknown ticker/field all block; cash double-add is named as a correction |
 | **Clerk** (`clerk.py`) | Event-driven: statement upload; Jason's direct instruction (`source="jason"`); other proposals via `POST /api/clerk/proposals` | Parsed Fidelity statement, or structured proposal `{kind, payload, source?}` — kinds `cash_update`, `watchlist_add`, `watchlist_remove`, `lot_add`, `decision`, `statement_import`; payloads validated field-by-field, unknown kinds/fields rejected, no LLM output ever executed as SQL | Applied change + after-the-fact report (inserted lots/sales/splits, cash recorded, verified read-back, backup path, Steward summary), or a held pending proposal with hold reasons + preview diff | **Yes — the only writer agent:** `lots`, `cash_positions`, `watchlist`, `decisions`, statement ingest tables, `proposals`, `agent_runs`. Every apply: stale-preview check, DB backup, single transaction under exclusive file lock, read-back verification, Steward re-check | **Auto-apply rule (Jason, 2026-12-25): trusted applies, ambiguity holds.** A Fidelity statement upload and Jason's own direct instructions apply immediately after deterministic validation — no routine approvals. Only failed validation holds (duplicate lot, totals that don't reconcile, unmatched ticker, unhandled/needs-review rows, unresolved split) as a pending `statement_import` proposal for Jason to apply/reject. Untrusted/ambiguous proposals keep the gated path: nothing written until Jason confirms via the apply endpoint |
@@ -263,16 +271,11 @@ restart. Back up `backend/investments.db` before structural changes.
 
 ## Known stale spots / unverifiable from this repo
 
-- `backend/README.md` says the refresh runs "twice daily, on the VM" from
-  `~/workspace/investments/refresh_db.py`, and `refresh/README.md` says
-  "the schedule has not moved" / running on the server is a future step.
-  Both are stale: as of 2026-12-25 the Pro crontab runs this repo's
-  `refresh/refresh_db.py` against `backend/investments.db` directly
-  (verified in `crontab -l`).
-- The 5:00 AM ET briefing and the Scout news search are Muse-side
-  routines outside this repo; their exact scheduling cannot be verified
-  from repo code. The Scout search has no fixed cron that this repo knows
-  about.
+- The 5:00 AM ET briefing is a Muse-side routine outside this repo
+  (cron `inbox-morning-briefing`, daily 05:00 America/New_York, with
+  Scout consumption in its instructions — verified 2026-12-25). A
+  separate Scout news-search ingest has no fixed cron; findings arrive
+  by `POST /api/scout/findings` whenever that routine runs.
 - `sales` and `splits` are defined in code but were not present in the
   live DB on 2026-12-25; they appear on the first statement ingest that
   creates them.
