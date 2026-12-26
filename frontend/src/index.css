@@ -370,3 +370,15 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e3e9ee; w
   .margin-row { grid-template-columns: 46px 1fr 56px 56px; gap: 6px; font-size: 0.85rem; padding: 5px 4px; }
   .margin-bars.no-bench .margin-row { grid-template-columns: 46px 1fr 56px; }
 }
+
+/* --- Agents view (agents-view) --- */
+/* Read-only agent tables: cells wrap on a phone instead of forcing
+   horizontal scroll; percentages live in a fixed-width right-aligned
+   column, never overlaid on a bar. */
+.agents-section h3 { margin: 14px 0 6px; font-size: 1rem; }
+.agents-table th, .agents-table td { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
+.agents-table .agents-pct { width: 84px; min-width: 84px; text-align: right; font-weight: 700; white-space: nowrap; }
+@media (max-width: 560px) {
+  .agents-table { font-size: 0.85rem; }
+  .agents-table th, .agents-table td { padding: 6px 5px; }
+}

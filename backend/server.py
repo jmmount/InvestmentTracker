@@ -79,6 +79,8 @@ Endpoints:
                                    agents Step 4) proposal + preview
                                    diff; writes nothing to portfolio
                                    tables until confirmed
+  GET  /api/agent-runs?limit=50  -> recent agent_runs, newest first
+                                   (Agents view)
   GET  /api/clerk/proposals      -> proposals (optional ?status=)
   GET  /api/clerk/proposals/{id} -> one proposal with its preview
   POST /api/clerk/proposals/{id}/apply
@@ -2403,6 +2405,22 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(404, {"ok": False,
                                         "error": "not_found"})
             return self._json(200, handle_clerk_get(pid))
+        # --- Agents view (agents-view) ---
+        if parsed.path == "/api/agent-runs":
+            from urllib.parse import parse_qs
+            if not DB_PATH.exists():
+                return self._json(500, {
+                    "ok": False,
+                    "error": "investments.db not found"})
+            limit = (parse_qs(parsed.query).get("limit") or [50])[0]
+            db = sqlite3.connect(DB_PATH)
+            try:
+                return self._json(200, {
+                    "ok": True,
+                    "runs": finance_agents.list_agent_runs(db, limit)})
+            finally:
+                db.close()
+        # --- end Agents view ---
         # --- Scout (finance agents Step 3) ---
         if parsed.path == "/api/scout/findings":
             from urllib.parse import parse_qs

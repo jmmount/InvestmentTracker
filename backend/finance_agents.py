@@ -72,6 +72,35 @@ def log_agent_run(db, agent, status, input_ref=None, output=None):
              json.dumps(output) if output is not None else None))
 
 
+def list_agent_runs(db, limit=50):
+    """Recent agent_runs, newest first (Agents view read endpoint).
+    Missing table = no runs yet, not an error."""
+    try:
+        limit = max(1, min(int(limit), 200))
+    except (TypeError, ValueError):
+        limit = 50
+    try:
+        rows = db.execute(
+            "SELECT id, agent, started_at, finished_at, status,"
+            " input_ref, output_ref, model, tokens, cost"
+            " FROM agent_runs ORDER BY id DESC LIMIT ?",
+            (limit,)).fetchall()
+    except sqlite3.Error:
+        return []
+    cols = ("id", "agent", "started_at", "finished_at", "status",
+            "input_ref", "output_ref", "model", "tokens", "cost")
+    out = []
+    for r in rows:
+        run = dict(zip(cols, r))
+        try:
+            run["output"] = (json.loads(run["output_ref"])
+                             if run["output_ref"] else None)
+        except Exception:
+            run["output"] = None
+        out.append(run)
+    return out
+
+
 def record_dcf_history(db, rows, db_path=None):
     """rows: iterable of (ticker, date, dcf, dcf_note). Only real DCF
     values are recorded — N/A tickers (BAC, funds) get no rows, and

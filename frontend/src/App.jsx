@@ -3,6 +3,7 @@ import Portfolio from './views/Portfolio.jsx'
 import Watchlist from './views/Watchlist.jsx'
 import UploadStatement from './views/UploadStatement.jsx'
 import Consultation from './views/Consultation.jsx'
+import Agents from './views/Agents.jsx'
 import { usePortfolio } from './data-portfolio.js'
 import TickerTape from './components/TickerTape.jsx'
 
@@ -29,6 +30,9 @@ export default function App() {
         <button type="button" className={view === 'consult' ? 'tab active' : 'tab'} onClick={() => setView('consult')}>
           Warren
         </button>
+        <button type="button" className={view === 'agents' ? 'tab active' : 'tab'} onClick={() => setView('agents')}>
+          Agents
+        </button>
       </nav>
       {view === 'portfolio' && pf.loading && (
         <p className="muted">Loading the portfolio from the local database…</p>
@@ -48,6 +52,7 @@ export default function App() {
       {view === 'watchlist' && <Watchlist />}
       {view === 'upload' && <UploadStatement />}
       {view === 'consult' && <Consultation />}
+      {view === 'agents' && <Agents />}
     </main>
     {pf.data && <TickerTape positions={pf.data.positions} />}
     </>
